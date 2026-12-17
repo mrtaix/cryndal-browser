@@ -468,6 +468,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _lastBlockedAdRule = MutableStateFlow<AdRuleCandidate?>(null)
     val lastBlockedAdRule: StateFlow<AdRuleCandidate?> = _lastBlockedAdRule.asStateFlow()
 
+    private val _adPreviewActive = MutableStateFlow(false)
+    val adPreviewActive: StateFlow<Boolean> = _adPreviewActive.asStateFlow()
+
     private val _aiChatSessions = MutableStateFlow<List<AiChatSession>>(emptyList())
     val aiChatSessions: StateFlow<List<AiChatSession>> = _aiChatSessions.asStateFlow()
 
@@ -1015,6 +1018,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val uri = request?.url ?: return false
             val u = uri.toString()
+            if (_markAdActive.value && tab.id == _activeTabId.value && request?.isForMainFrame == true) {
+                // While picking an ad, the page must never navigate away when a tapped ad has a link.
+                return true
+            }
             if (u.startsWith("cryndal://reload")) {
                 val target = tab.lastErrorUrl ?: tab.lastGood
                 target?.let { view?.loadUrl(it) } ?: view?.loadUrl(homeUrl())
@@ -1114,6 +1121,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _autofillPrompt.value = null
                 _markAdActive.value = false
                 _pendingAdRule.value = null
+                _adPreviewActive.value = false
                 showBars()
             }
             publishTabs()
@@ -1284,6 +1292,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isUserGesture: Boolean,
             resultMsg: Message?
         ): Boolean {
+            if (_markAdActive.value) return false
             val href = view?.hitTestResult?.extra
             if (!href.isNullOrEmpty() && AdBlock.isBlocked(Uri.parse(href).host)) {
                 return false
@@ -1307,6 +1316,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _autofillPrompt.value = null
                 _markAdActive.value = false
                 _pendingAdRule.value = null
+                _adPreviewActive.value = false
                 stopAutoScroll()
                 showBars()
                 val childWeb = getOrCreateWebView(view.context, newId)
@@ -3907,6 +3917,315 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private data class AiToolCall(val tool: String, val args: JSONObject)
     private data class AiToolResult(val ok: Boolean, val summary: String, val detail: String)
 
+    private val adScanJs: String = """
+        var vw = window.innerWidth || 360;
+        var vh = window.innerHeight || 640;
+        var total = Math.max(1, vw * vh);
+        var AD_HOST_RE = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|imasdk\.googleapis\.com|adsrvr\.org|adnxs\.com|pubmatic\.com|rubiconproject\.com|criteo\.com|taboola\.com|outbrain\.com|mgid\.com|propellerads\.com|popads\.net|onclickads\.net|popcash\.net|adsterra\.com|hilltopads\.net|juicyads\.com|exoclick\.com|exosrv\.com|trafficjunky\.net|trafficstars\.com|bidvertiser\.com|revcontent\.com|zergnet\.com|adform\.net|smartadserver\.com|spotxchange\.com|springserve\.com|aniview\.com|connatix\.com|teads\.tv|vidoomy\.com|primis\.tech|media\.net|clickadu\.com|adcash\.com|adroll\.com|yieldmo\.com)${'$'}/i;
+        var AD_ATTR_RE = /(^|[-_\s])(ads?|adsbygoogle|advert(isement|ising)?|ad[-_]?(container|wrapper|wrap|slot|unit|tag|box|banner|overlay|layer|area|space|frame)|banner[-_]?ad|sponsor(ed)?|video[-_]?ads?|google[-_]?ads|dfp|gpt[-_]?ad|preroll|midroll|postroll|popunder|interstitial)([-_\s]|${'$'})/i;
+        var AD_SRC_RE = /(doubleclick|googlesyndication|google_ads_iframe|adservice|adsbygoogle|adunit|adserver|prebid|\/vast|vpaid|imasdk)/i;
+        function classStr(el) {
+          try {
+            if (!el) return '';
+            if (typeof el.className === 'string') return el.className;
+            if (el.getAttribute) return el.getAttribute('class') || '';
+          } catch (e) { }
+          return '';
+        }
+        function isAdUrl(u) {
+          if (!u) return false;
+          var s = String(u);
+          if (!/^https?:/i.test(s)) return false;
+          try {
+            var x = new URL(s, location.href);
+            var host = (x.hostname || '').toLowerCase();
+            if (host && AD_HOST_RE.test(host)) return true;
+            if (/^(ad[0-9]?|ads?)[.-]/i.test(host)) return true;
+            var pathq = (x.pathname || '') + (x.search || '');
+            if (/(^|[\/_.?=&-])(ads?|advert(isement|ising)?|adserver|adservice|adunit|adtag|ad_tag|adslot|vast|vmap|vpaid|preroll|midroll|postroll|pre-roll|videoad|video-ad|banner-ad)([\/_.?=&-]|${'$'})/i.test(pathq)) return true;
+          } catch (e) { }
+          return false;
+        }
+        function textAd(el) {
+          try {
+            var t = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || (el.innerText || el.textContent || '');
+            t = String(t).replace(/\s+/g, ' ').trim().slice(0, 220);
+            return /(^|\s)(advertisement|advertising|sponsored|promoted|ads by google|skip ad|quảng cáo|quang cao)(\s|${'$'})/i.test(t);
+          } catch (e) { return false; }
+        }
+        function stableClasses(el) {
+          var out = [];
+          try {
+            var raw = classStr(el);
+            var parts = raw.trim().split(/\s+/);
+            for (var i = 0; i < parts.length && out.length < 3; i++) {
+              var c = parts[i];
+              if (!c || c.length > 30) continue;
+              if (!/^[A-Za-z_][\w-]*${'$'}/.test(c)) continue;
+              if (/(^|[-_])[0-9]{4,}(${'$'}|[-_])/.test(c)) continue;
+              if (/^(active|open|show|hidden|hover|focus|selected|loaded|playing|visible|in|out|expanded|collapsed)${'$'}/i.test(c)) continue;
+              if (out.indexOf(c) < 0) out.push(c);
+            }
+          } catch (e) { }
+          return out;
+        }
+        function uniqueSelector(el) {
+          if (!el || el.nodeType !== 1) return '';
+          try {
+            var id = el.getAttribute && el.getAttribute('id');
+            if (id && /^[A-Za-z_][\w-]*${'$'}/.test(id)) {
+              var byId = '#' + id;
+              var found = document.querySelectorAll(byId);
+              if (found.length === 1 && found[0] === el) return byId;
+            }
+          } catch (e) { }
+          function partFor(node) {
+            var tag = (node.tagName || 'div').toLowerCase();
+            var cls = stableClasses(node);
+            return tag + (cls.length ? '.' + cls.join('.') : '');
+          }
+          function withNth(node, part) {
+            try {
+              var p = node.parentElement;
+              if (!p) return part;
+              var sibs = p.children || [];
+              var same = 0, idx = 0;
+              var tag = (node.tagName || '').toLowerCase();
+              for (var i = 0; i < sibs.length; i++) {
+                if ((sibs[i].tagName || '').toLowerCase() === tag) {
+                  same++;
+                  if (sibs[i] === node) idx = same;
+                }
+              }
+              if (same > 1) return part + ':nth-of-type(' + idx + ')';
+            } catch (e) { }
+            return part;
+          }
+          var parts = [];
+          var cur = el;
+          var depth = 0;
+          while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 7) {
+            var p = partFor(cur);
+            var cand = [p].concat(parts).join(' > ');
+            var uniq = false;
+            try { var l = document.querySelectorAll(cand); uniq = l.length === 1 && l[0] === el; } catch (e) { }
+            if (!uniq) p = withNth(cur, p);
+            parts.unshift(p);
+            cand = parts.join(' > ');
+            try {
+              var l2 = document.querySelectorAll(cand);
+              if (l2.length === 1 && l2[0] === el) return cand;
+            } catch (e) { }
+            cur = cur.parentElement;
+            depth++;
+          }
+          return parts.join(' > ');
+        }
+        function describe(el) {
+          try {
+            var tag = (el.tagName || 'div').toLowerCase();
+            var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+            var txt = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'))) || (el.innerText || el.textContent || '');
+            txt = String(txt).replace(/\s+/g, ' ').trim().slice(0, 70);
+            var s = tag + ' · ' + Math.round(r.width) + '×' + Math.round(r.height);
+            if (txt) s += ' · ' + txt;
+            return s;
+          } catch (e) { return 'element'; }
+        }
+        function evaluate(el) {
+          var score = 0;
+          var reasons = [];
+          var tag = (el.tagName || '').toLowerCase();
+          var idc = ((el.id || '') + ' ' + classStr(el)).trim();
+          if (idc && AD_ATTR_RE.test(idc)) { score += 6; reasons.push('ad name'); }
+          if (tag === 'ins' && /adsbygoogle/i.test(classStr(el))) { score += 9; reasons.push('adsbygoogle'); }
+          if (el.getAttribute) {
+            if (el.getAttribute('data-ad') !== null || el.getAttribute('data-ad-slot') !== null || el.getAttribute('data-ad-client') !== null || el.getAttribute('data-google-query-id')) { score += 8; reasons.push('ad attribute'); }
+            var onclk = el.getAttribute('onclick') || '';
+            if (/(window\.open|popunder|adservice|googlesyndication)/i.test(onclk)) { score += 3; reasons.push('ad click handler'); }
+          }
+          if (tag === 'iframe') {
+            var src = (el.getAttribute('src') || el.getAttribute('data-src') || '') + ' ' + (el.id || '') + ' ' + (el.name || '');
+            if (src && (isAdUrl(src) || AD_SRC_RE.test(src))) { score += 9; reasons.push('ad iframe'); }
+          }
+          try {
+            if (el.querySelector && el.querySelector('ins.adsbygoogle, iframe[id^="google_ads_iframe"], iframe[name^="google_ads_iframe"], iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[src*="adservice"], [data-ad-slot]')) { score += 7; reasons.push('contains ad frame'); }
+          } catch (e) { }
+          var r = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+          try {
+            var b = el.getBoundingClientRect();
+            r = { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height };
+          } catch (e) { }
+          var visW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+          var visH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+          var area = visW * visH;
+          var coverage = area / total;
+          var cs = null;
+          try { cs = getComputedStyle(el); } catch (e) { }
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.02)) return null;
+          if (cs) {
+            var pos = cs.position || '';
+            var fixed = pos === 'fixed' || pos === 'sticky';
+            var z = parseInt(cs.zIndex, 10) || 0;
+            var bg = cs.backgroundColor || '';
+            var transparent = bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent';
+            if (fixed && area > 0) {
+              if (transparent && coverage >= 0.35 && z >= 100) { score += 9; reasons.push('invisible fullscreen overlay'); }
+              else if (coverage >= 0.7 && z >= 500) {
+                score += 5; reasons.push('fullscreen overlay');
+                if (textAd(el)) { score += 4; reasons.push('ad label'); }
+              } else if (coverage >= 0.7 && z >= 50 && tag === 'a') {
+                score += 4; reasons.push('fullscreen click overlay');
+              } else if (coverage >= 0.08 && coverage < 0.5 && z >= 100 && (tag === 'iframe' || idc && AD_ATTR_RE.test(idc))) {
+                score += 2; reasons.push('floating ad');
+              }
+            }
+            if (tag === 'a' && el.href && isAdUrl(el.href) && area > 0) { score += 8; reasons.push('ad link'); }
+          }
+          var links = [];
+          try { links = el.querySelectorAll ? el.querySelectorAll('a[href]') : []; } catch (e) { }
+          for (var i = 0; i < links.length && i < 5; i++) {
+            var h = links[i].href || '';
+            if (h && isAdUrl(h)) { score += 5; reasons.push('ad link inside'); break; }
+          }
+          if (textAd(el)) { score += 3; reasons.push('ad label'); }
+          if (!score) return null;
+          return { score: score, reasons: reasons, area: area, coverage: coverage };
+        }
+        var all = document.querySelectorAll('body *');
+        var list = [];
+        for (var i = 0; i < all.length && i < 6000; i++) {
+          var el = all[i];
+          if (!el || el.nodeType !== 1) continue;
+          if (el.id && String(el.id).indexOf('__cryndal') === 0) continue;
+          var tagU = (el.tagName || '').toUpperCase();
+          if (tagU === 'SCRIPT' || tagU === 'STYLE' || tagU === 'LINK' || tagU === 'META' || tagU === 'VIDEO' || tagU === 'AUDIO' || tagU === 'MAIN' || tagU === 'ARTICLE') continue;
+          var idc = ((el.id || '') + ' ' + classStr(el)).trim();
+          var quick = !!(idc && AD_ATTR_RE.test(idc));
+          if (!quick && (tagU === 'IFRAME' || tagU === 'INS')) quick = true;
+          if (!quick && el.getAttribute && (el.getAttribute('data-ad') !== null || el.getAttribute('data-ad-slot') !== null || el.getAttribute('data-ad-client') !== null)) quick = true;
+          if (!quick) {
+            try {
+              var cs0 = getComputedStyle(el);
+              if (cs0 && (cs0.position === 'fixed' || cs0.position === 'sticky')) quick = true;
+            } catch (e) { }
+          }
+          if (!quick) continue;
+          var info = evaluate(el);
+          if (!info || info.score < 4 || info.area < 400) continue;
+          list.push({ el: el, score: info.score, reasons: info.reasons, area: info.area, coverage: info.coverage });
+        }
+        list.sort(function (a, b) { return (b.area - a.area) || (b.score - a.score); });
+        var chosen = [];
+        for (var k = 0; k < list.length && chosen.length < 30; k++) {
+          var c = list[k];
+          var skip = false;
+          for (var m = 0; m < chosen.length; m++) {
+            try {
+              if (chosen[m].el.contains(c.el) || c.el.contains(chosen[m].el)) { skip = true; break; }
+            } catch (e) { }
+          }
+          if (skip) continue;
+          var sel = uniqueSelector(c.el);
+          if (!sel) continue;
+          chosen.push(c);
+          c.selector = sel;
+          c.label = describe(c.el);
+          c.reason = c.reasons.join(', ');
+        }
+        var out = [];
+        for (var q = 0; q < chosen.length; q++) {
+          out.push({
+            selector: chosen[q].selector,
+            label: chosen[q].label,
+            reason: chosen[q].reason,
+            score: chosen[q].score,
+            area: Math.round(chosen[q].area)
+          });
+        }
+        return out;
+    """.trimIndent()
+
+    private suspend fun toolAutoBlockAds(args: JSONObject): AiToolResult {
+        val dryRun = args.optBoolean("dryRun", args.optBoolean("preview", false))
+        val limit = args.optInt("limit", 12).coerceIn(1, 20)
+        val minScore = args.optInt("minScore", 6).coerceIn(4, 14)
+        val wv = activeWebView() ?: return AiToolResult(false, "No active page", "Open a webpage first.")
+        val url = activeHolder()?.url ?: wv.url.orEmpty()
+        val host = adRuleHostFromUrl(url)
+            ?: return AiToolResult(false, "Cannot block ads", "Current page has no website host.")
+        val res = evalJsAsync(adScanJs, 9000L)
+        if (res.startsWith("ERROR:")) return AiToolResult(false, "Ad scan failed", res)
+        val arr = try { JSONArray(res) } catch (_: Exception) { JSONArray() }
+        val candidates = mutableListOf<JSONObject>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optInt("score", 0) >= minScore) candidates.add(o)
+        }
+        if (candidates.isEmpty()) {
+            val msg = "Scanner found ${arr.length()} ad-like candidate(s); none reached minScore=$minScore. " +
+                "Use run_js to inspect the DOM for ad iframes/overlays, or call auto_block_ads with minScore=4."
+            return AiToolResult(true, if (dryRun) "No ad candidates at threshold $minScore" else "No ads detected to block", msg)
+        }
+        val detail = candidates.take(limit).joinToString("\n") { o ->
+            "- [score ${o.optInt("score")}] ${o.optString("selector")} | ${o.optString("label")} | ${o.optString("reason")}"
+        }
+        if (dryRun) {
+            return AiToolResult(true, "Found ${candidates.size} ad candidate(s)", detail.take(6000))
+        }
+        val selectorsToAdd = candidates.take(limit).mapNotNull { o ->
+            o.optString("selector", "").trim().takeIf { it.isNotEmpty() }
+        }
+        val rules = loadAdRulesForHost(host).toMutableList()
+        val added = mutableListOf<String>()
+        for (sel in selectorsToAdd) {
+            if (!rules.contains(sel)) {
+                rules.add(sel)
+                added.add(sel)
+            }
+        }
+        if (added.isNotEmpty()) {
+            saveAdRulesForHost(host, rules)
+            _lastBlockedAdRule.value = AdRuleCandidate(host, added.last())
+        }
+        injectCustomAdRules(wv, url)
+        val selArr = JSONArray()
+        selectorsToAdd.forEach { selArr.put(it) }
+        val verifyJs = """
+            var sels = $selArr;
+            var out = [];
+            for (var i = 0; i < sels.length; i++) {
+              var s = sels[i];
+              try {
+                var els = document.querySelectorAll(s);
+                var hidden = 0;
+                for (var j = 0; j < els.length; j++) {
+                  var cs = getComputedStyle(els[j]);
+                  if (cs.display === 'none' || cs.visibility === 'hidden') hidden++;
+                }
+                out.push({ s: s, matched: els.length, hidden: hidden });
+              } catch (e) { out.push({ s: s, error: String(e) }); }
+            }
+            return out;
+        """.trimIndent()
+        val verify = evalJsAsync(verifyJs, 6000L)
+        val summary = if (added.isEmpty()) "Ad rules already active (${candidates.size} found)" else "Blocked ${added.size} ad element(s)"
+        val body = buildString {
+            appendLine("Host: $host")
+            appendLine("Newly added rules (${added.size}):")
+            if (added.isEmpty()) appendLine("(none — already blocked)") else added.forEach { appendLine("- $it") }
+            appendLine()
+            appendLine("Detection details:")
+            appendLine(detail.take(3000))
+            appendLine()
+            appendLine("Verification:")
+            appendLine(verify.take(2500))
+            appendLine()
+            append("Total ad rules for this site: ${rules.size}. If verification still shows visible ad elements or hidden=0, inspect with run_js and block more selectors.")
+        }
+        return AiToolResult(true, summary, body)
+    }
+
     private fun parseAiActions(text: String): List<AiToolCall> {
         val out = mutableListOf<AiToolCall>()
         val actionRegex = Regex("""<(?:cryndal_)?action>\s*([\s\S]*?)\s*</(?:cryndal_)?action>""", RegexOption.IGNORE_CASE)
@@ -3950,8 +4269,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun buildAgentFollowUpPrompt(
         originalPrompt: String,
         transcript: String,
-        steps: List<AiActionStep>
+        steps: List<AiActionStep>,
+        title: String = "",
+        url: String = ""
     ): String = buildString {
+        if (url.isNotBlank()) {
+            appendLine("[Active page]")
+            if (title.isNotBlank()) appendLine("Title: $title")
+            appendLine("URL: $url")
+            appendLine()
+        }
         appendLine("[Original user request]")
         appendLine(originalPrompt)
         appendLine()
@@ -3981,11 +4308,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val transcript = StringBuilder()
         var round = 0
         var totalActions = 0
-        val maxRounds = 7
-        val maxActions = 16
+        val maxRounds = 14
+        val maxActions = 40
         var first = true
         while (true) {
-            val promptForCall = if (first) userPrompt else buildAgentFollowUpPrompt(userPrompt, transcript.toString(), steps)
+            val promptForCall = if (first) userPrompt else buildAgentFollowUpPrompt(userPrompt, transcript.toString(), steps, title, url)
             if (!first) {
                 onProgress(steps.joinToString("\n") { (if (it.ok) "✓ " else "✗ ") + it.tool + ": " + it.summary })
             }
@@ -4012,7 +4339,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val note = "\n\n(Stopped after $totalActions tool action(s) to avoid an endless loop.)"
                 return reply.copy(text = (cleaned + note).trim()) to steps.toList()
             }
-            for (call in calls.take(4)) {
+            for (call in calls.take(6)) {
                 if (totalActions >= maxActions) break
                 totalActions++
                 _aiStreamingText.value = "⚙ ${call.tool}…"
@@ -4026,8 +4353,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 )
                 transcript.append("\n[").append(totalActions).append("] ")
-                    .append(call.tool).append(" args=").append(call.args.toString().take(500)).append("\n")
-                    .append(if (res.ok) "OK: " else "ERROR: ").append(res.detail.take(3500)).append("\n")
+                    .append(call.tool).append(" args=").append(call.args.toString().take(600)).append("\n")
+                    .append(if (res.ok) "OK: " else "ERROR: ").append(res.detail.take(4000)).append("\n")
                 onProgress(steps.joinToString("\n") { (if (it.ok) "✓ " else "✗ ") + it.tool + ": " + it.summary })
             }
             round++
@@ -4101,13 +4428,19 @@ $code
                 "list_tabs" -> toolListTabs()
                 "sniff_media", "find_media", "get_media" -> toolSniffMedia()
                 "play_video", "open_player" -> toolPlayVideo(args)
-                "mark_as_ad", "start_ad_picker" -> {
+                "auto_block_ads", "block_ads", "hide_ads", "remove_ads", "auto_hide_ads", "mark_as_ad" -> toolAutoBlockAds(args)
+                "scan_ads", "find_ads", "detect_ads" -> {
+                    val scanArgs = try { JSONObject(args.toString()) } catch (_: Exception) { JSONObject() }
+                    scanArgs.put("dryRun", true)
+                    toolAutoBlockAds(scanArgs)
+                }
+                "start_ad_picker", "pick_ad", "manual_ad_picker" -> {
                     startMarkAsAd()
                     if (_markAdActive.value) {
                         AiToolResult(
                             true,
-                            "Element picker started",
-                            "The picker overlay is active on the active tab. Ask the user to tap the ad/element on the page, then confirm in the banner."
+                            "Manual ad picker started",
+                            "The manual picker is active on the active tab. Ask the user to tap the ad/element on the page, preview it if needed, then confirm."
                         )
                     } else {
                         AiToolResult(false, "Cannot start picker", "No real webpage is open in the active tab.")
@@ -4137,7 +4470,7 @@ $code
                 else -> AiToolResult(
                     false,
                     "Unknown tool $rawTool",
-                    "Supported tools: get_page, read_page, run_js, create_script, list_scripts, navigate, open_tab, list_tabs, sniff_media, play_video, mark_as_ad, block_selector, list_ad_rules, clear_ad_rules, scroll, click, fill, download."
+                    "Supported tools: get_page, read_page, run_js, create_script, list_scripts, navigate, open_tab, list_tabs, sniff_media, play_video, auto_block_ads, scan_ads, block_selector, list_ad_rules, clear_ad_rules, scroll, click, fill, download, start_ad_picker."
                 )
             }
         } catch (e: CancellationException) {
@@ -4898,6 +5231,97 @@ return out.slice(0, 60);""",
         (function(){
           try { if (window.__bbAdPick && window.__bbAdPick.destroy) window.__bbAdPick.destroy(); } catch(e){}
           var boxEl = null, chipEl = null, pickedEl = null, lastPickAt = 0;
+          var hintLayer = null;
+          var hintTimer = null;
+          var hintPending = false;
+          var downX = 0, downY = 0, downAt = 0, moved = false;
+          var guidesHidden = false;
+          var AD_HOST_RE = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.com|imasdk\.googleapis\.com|adsrvr\.org|adnxs\.com|pubmatic\.com|rubiconproject\.com|criteo\.com|taboola\.com|outbrain\.com|mgid\.com|propellerads\.com|popads\.net|onclickads\.net|popcash\.net|adsterra\.com|hilltopads\.net|juicyads\.com|exoclick\.com|exosrv\.com|trafficjunky\.net|trafficstars\.com|bidvertiser\.com|revcontent\.com|zergnet\.com|adform\.net|smartadserver\.com|spotxchange\.com|springserve\.com|aniview\.com|connatix\.com|teads\.tv|vidoomy\.com|primis\.tech|media\.net|clickadu\.com|adcash\.com|adroll\.com|yieldmo\.com)${'$'}/i;
+          var AD_ATTR_RE = /(^|[-_\s])(ads?|adsbygoogle|advert(isement|ising)?|ad[-_]?(container|wrapper|wrap|slot|unit|tag|box|banner|overlay|layer|area|space|frame)|banner[-_]?ad|sponsor(ed)?|video[-_]?ads?|google[-_]?ads|dfp|gpt[-_]?ad|preroll|midroll|postroll|popunder|interstitial)([-_\s]|${'$'})/i;
+          var AD_SRC_RE = /(doubleclick|googlesyndication|google_ads_iframe|adservice|adsbygoogle|adunit|adserver|prebid|imasdk)/i;
+          function viewW() { return window.innerWidth || 360; }
+          function viewH() { return window.innerHeight || 640; }
+          function classStr(el) {
+            try {
+              if (!el) return '';
+              if (typeof el.className === 'string') return el.className;
+              if (el.getAttribute) return el.getAttribute('class') || '';
+            } catch(e) {}
+            return '';
+          }
+          function isAdUrl(u) {
+            if (!u) return false;
+            var s = String(u);
+            if (!/^https?:/i.test(s)) return false;
+            try {
+              var x = new URL(s, location.href);
+              var host = (x.hostname || '').toLowerCase();
+              if (host && AD_HOST_RE.test(host)) return true;
+              if (/^(ad[0-9]?|ads?)[.-]/i.test(host)) return true;
+              var pathq = (x.pathname || '') + (x.search || '');
+              if (/(^|[\/_.?=&-])(ads?|advert(isement|ising)?|adserver|adservice|adunit|adtag|ad_tag|adslot|vast|vmap|vpaid|preroll|midroll|postroll|pre-roll|videoad|video-ad|banner-ad)([\/_.?=&-]|${'$'})/i.test(pathq)) return true;
+            } catch(e) {}
+            return false;
+          }
+          function isOurs(el) {
+            try {
+              var id = el && el.id ? String(el.id) : '';
+              if (id.indexOf('__cryndal_ad_') === 0) return true;
+              var cl = el && el.className ? String(el.className) : '';
+              if (cl.indexOf('__cryndal_ad_') >= 0) return true;
+            } catch(e) {}
+            return false;
+          }
+          function scoreOf(el) {
+            if (!el || el.nodeType !== 1) return { score: 0, reasons: [] };
+            var score = 0, reasons = [];
+            try {
+              var tag = (el.tagName || '').toLowerCase();
+              var idc = ((el.id || '') + ' ' + classStr(el)).trim();
+              if (idc && AD_ATTR_RE.test(idc)) { score += 6; reasons.push('ad name'); }
+              if (tag === 'ins' && /adsbygoogle/i.test(classStr(el))) { score += 9; reasons.push('adsbygoogle'); }
+              if (tag === 'iframe') {
+                var src = (el.getAttribute('src') || el.getAttribute('data-src') || '') + ' ' + (el.id || '') + ' ' + (el.name || '');
+                if (isAdUrl(src) || AD_SRC_RE.test(src)) { score += 9; reasons.push('ad iframe'); }
+              }
+              if (el.getAttribute) {
+                if (el.getAttribute('data-ad') !== null || el.getAttribute('data-ad-slot') !== null || el.getAttribute('data-google-query-id')) { score += 8; reasons.push('ad attr'); }
+                var onclk = el.getAttribute('onclick') || '';
+                if (/(window\.open|popunder|adservice|googlesyndication)/i.test(onclk)) { score += 3; reasons.push('ad click'); }
+              }
+              try {
+                if (el.querySelector && el.querySelector('ins.adsbygoogle, iframe[id^="google_ads_iframe"], iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[src*="adservice"], [data-ad-slot]')) { score += 6; reasons.push('contains ad'); }
+              } catch(e) {}
+              var iw = viewW(), ih = viewH(), total = Math.max(1, iw * ih);
+              var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              var cov = 0;
+              if (r) {
+                var vw = Math.max(0, Math.min(r.right, iw) - Math.max(r.left, 0));
+                var vh = Math.max(0, Math.min(r.bottom, ih) - Math.max(r.top, 0));
+                cov = (vw * vh) / total;
+                var cs = null;
+                try { cs = getComputedStyle(el); } catch(e) {}
+                if (cs && (cs.position === 'fixed' || cs.position === 'sticky')) {
+                  var z = parseInt(cs.zIndex, 10) || 0;
+                  var bg = cs.backgroundColor || '';
+                  var transparent = bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent';
+                  if (transparent && cov >= 0.3 && z >= 100) { score += 9; reasons.push('invisible overlay'); }
+                  else if (cov >= 0.7 && z >= 500) { score += 4; reasons.push('fullscreen overlay'); }
+                  else if (cov >= 0.7 && z >= 50 && tag === 'a') { score += 4; reasons.push('fullscreen link'); }
+                }
+                if (tag === 'a' && el.href && isAdUrl(el.href) && cov > 0.04) { score += 8; reasons.push('ad link'); }
+              }
+              var links = [];
+              try { links = el.querySelectorAll ? el.querySelectorAll('a[href]') : []; } catch(e) {}
+              for (var i = 0; i < links.length && i < 4; i++) {
+                if (isAdUrl(links[i].href || '')) { score += 5; reasons.push('ad link inside'); break; }
+              }
+              var txt = '';
+              try { txt = String((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || (el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim().slice(0, 160); } catch(e) {}
+              if (/(^|\s)(advertisement|advertising|sponsored|promoted|ads by google|skip ad|quảng cáo|quang cao)(\s|${'$'})/i.test(txt)) { score += 3; reasons.push('ad label'); }
+            } catch(e) {}
+            return { score: score, reasons: reasons };
+          }
           function ensureOverlay() {
             var root = document.documentElement || document.body;
             if (!root) return;
@@ -4907,12 +5331,24 @@ return out.slice(0, 60);""",
               boxEl.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483646;border:3px solid #e11d48;background:rgba(225,29,72,0.14);box-sizing:border-box;border-radius:4px;display:none;';
               root.appendChild(boxEl);
             }
+            if (chipEl) {
+              var r0 = root.ownerDocument ? root : document;
+              if (r0.documentElement && chipEl.parentNode !== document.documentElement) document.documentElement.appendChild(chipEl);
+            }
             if (!chipEl) {
               chipEl = document.createElement('div');
               chipEl.id = '__cryndal_ad_pick_chip';
               chipEl.style.cssText = 'position:fixed;left:8px;top:8px;pointer-events:none;z-index:2147483647;background:#e11d48;color:#fff;font:600 11px/1.35 system-ui,-apple-system,sans-serif;padding:4px 9px;border-radius:999px;max-width:80vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none;box-shadow:0 4px 12px rgba(0,0,0,0.35);';
               root.appendChild(chipEl);
             }
+            if (!hintLayer) {
+              hintLayer = document.createElement('div');
+              hintLayer.id = '__cryndal_ad_hint_layer';
+              hintLayer.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483644;margin:0;padding:0;overflow:hidden;';
+              root.appendChild(hintLayer);
+            }
+            if (boxEl.parentNode !== root) root.appendChild(boxEl);
+            if (chipEl.parentNode !== root) root.appendChild(chipEl);
           }
           function drawBox() {
             if (!pickedEl || !boxEl) return;
@@ -4921,39 +5357,39 @@ return out.slice(0, 60);""",
               boxEl.style.display = 'block';
               var left = Math.max(0, r.left);
               var top = Math.max(0, r.top);
-              var right = Math.min(window.innerWidth || r.right, r.right);
-              var bottom = Math.min(window.innerHeight || r.bottom, r.bottom);
+              var right = Math.min(viewW(), r.right);
+              var bottom = Math.min(viewH(), r.bottom);
               boxEl.style.left = left + 'px';
               boxEl.style.top = top + 'px';
               boxEl.style.width = Math.max(2, right - left) + 'px';
               boxEl.style.height = Math.max(2, bottom - top) + 'px';
-            } catch(e){}
+            } catch(e) {}
           }
           function hideOverlays() {
-            try { if (boxEl) boxEl.style.display = 'none'; if (chipEl) chipEl.style.display = 'none'; } catch(e){}
+            try { if (boxEl) boxEl.style.display = 'none'; if (chipEl) chipEl.style.display = 'none'; } catch(e) {}
           }
           function stableClasses(el) {
             var out = [];
             try {
-              var raw = (el.className && typeof el.className === 'string') ? el.className : '';
+              var raw = classStr(el);
               var parts = raw.trim().split(/\s+/);
               for (var i = 0; i < parts.length && out.length < 3; i++) {
                 var c = parts[i];
                 if (!c || c.length > 28) continue;
-                if (!/^[A-Za-z_][\w-]*$/.test(c)) continue;
-                if (/(^|[-_])[0-9]{4,}($|[-_])/.test(c)) continue;
-                if (/^(active|open|show|hidden|hover|focus|selected|loaded|playing|visible|in|out|expanded|collapsed)$/i.test(c)) continue;
+                if (!/^[A-Za-z_][\w-]*${'$'}/.test(c)) continue;
+                if (/(^|[-_])[0-9]{4,}(${'$'}|[-_])/.test(c)) continue;
+                if (/^(active|open|show|hidden|hover|focus|selected|loaded|playing|visible|in|out|expanded|collapsed)${'$'}/i.test(c)) continue;
                 if (out.indexOf(c) < 0) out.push(c);
               }
-            } catch(e){}
+            } catch(e) {}
             return out;
           }
           function partFor(el) {
             var tag = (el.tagName || 'div').toLowerCase();
             var id = el.getAttribute && el.getAttribute('id');
-            if (id && /^[A-Za-z_][\w-]*$/.test(id)) {
+            if (id && /^[A-Za-z_][\w-]*${'$'}/.test(id)) {
               var byId = '#' + id;
-              try { if (document.querySelectorAll(byId).length === 1) return byId; } catch(e){}
+              try { if (document.querySelectorAll(byId).length === 1) return byId; } catch(e) {}
             }
             var cls = stableClasses(el);
             return tag + (cls.length ? '.' + cls.join('.') : '');
@@ -4972,7 +5408,7 @@ return out.slice(0, 60);""",
                 }
               }
               if (same > 1) return part + ':nth-of-type(' + idx + ')';
-            } catch(e){}
+            } catch(e) {}
             return part;
           }
           function isUnique(sel, el) {
@@ -4981,7 +5417,7 @@ return out.slice(0, 60);""",
           function uniqueSelector(el) {
             if (!el || el.nodeType !== 1) return '';
             var id = el.getAttribute && el.getAttribute('id');
-            if (id && /^[A-Za-z_][\w-]*$/.test(id)) {
+            if (id && /^[A-Za-z_][\w-]*${'$'}/.test(id)) {
               var s = '#' + id;
               if (isUnique(s, el)) return s;
             }
@@ -5026,87 +5462,254 @@ return out.slice(0, 60);""",
               return s;
             } catch(e) { return 'element'; }
           }
-          function pick(target, x, y) {
-            if (window.__bbAdPickDone) return;
-            var now = Date.now();
-            if (now - lastPickAt < 350) return;
-            lastPickAt = now;
-            var el = target;
+          function pointOf(e) {
             try {
-              if ((!el || el === document.body || el === document.documentElement) && typeof x === 'number') {
-                el = document.elementFromPoint(x, y);
+              if (e.touches && e.touches.length) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+              if (e.changedTouches && e.changedTouches.length) return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
+              if (typeof e.clientX === 'number') return { x: e.clientX, y: e.clientY };
+            } catch(err) {}
+            return null;
+          }
+          function pick(x, y, fallbackTarget) {
+            var now = Date.now();
+            if (now - lastPickAt < 300) return;
+            lastPickAt = now;
+            var stack = [];
+            try {
+              stack = (typeof x === 'number' && typeof y === 'number' && document.elementsFromPoint) ? document.elementsFromPoint(x, y) : [];
+            } catch(e) { stack = []; }
+            if (!stack.length && typeof x === 'number' && typeof y === 'number') {
+              try { var ep = document.elementFromPoint(x, y); if (ep) stack = [ep]; } catch(e) {}
+            }
+            if (!stack.length && fallbackTarget) stack = [fallbackTarget];
+            var hit = null;
+            for (var i = 0; i < stack.length; i++) {
+              var el = stack[i];
+              if (!el || el.nodeType !== 1) continue;
+              if (el.__bbAdTarget) { hit = el.__bbAdTarget; break; }
+              if (isOurs(el)) continue;
+              hit = el;
+              break;
+            }
+            if (!hit && fallbackTarget && !isOurs(fallbackTarget)) hit = fallbackTarget;
+            if (!hit || hit === document.body || hit === document.documentElement) return;
+            var bestEl = hit;
+            var bestScore = 0;
+            var bestReasons = [];
+            function consider(el) {
+              if (!el || el.nodeType !== 1) return;
+              if (el === document.body || el === document.documentElement) return;
+              if (isOurs(el)) return;
+              var info = scoreOf(el);
+              if (info.score >= 5 && info.score >= bestScore) {
+                bestScore = info.score;
+                bestEl = el;
+                bestReasons = info.reasons;
               }
-            } catch(e){}
-            if (!el || el === document.body || el === document.documentElement) return;
-            if (el.closest && el.closest('#__cryndal_ad_pick_box,#__cryndal_ad_pick_chip')) return;
-            pickedEl = el;
+            }
+            consider(hit);
+            for (var j = 0; j < stack.length && j < 12; j++) {
+              var sEl = stack[j];
+              if (!sEl || typeof sEl.nodeType !== 'number') continue;
+              if (sEl.__bbAdTarget) continue;
+              if (isOurs(sEl)) continue;
+              consider(sEl);
+            }
+            var anc = hit;
+            for (var d = 0; anc && anc.nodeType === 1 && d < 7; d++, anc = anc.parentElement) {
+              consider(anc);
+            }
+            pickedEl = bestEl;
             ensureOverlay();
             drawBox();
-            var label = describe(el);
+            var label = describe(bestEl);
+            if (bestScore >= 5 && bestReasons.length) {
+              try { label += ' · ' + bestReasons.join(', '); } catch(e) {}
+            }
             try {
               if (chipEl) {
                 chipEl.textContent = 'Selected: ' + label;
                 chipEl.style.display = 'block';
               }
-            } catch(e){}
-            var sel = uniqueSelector(el);
-            var parentSel = parentBlockSelector(el);
+            } catch(e) {}
+            var sel = uniqueSelector(bestEl);
+            var parentSel = parentBlockSelector(bestEl);
             if (sel && window.BBAdMark) {
-              window.__bbAdPickDone = true;
-              try { window.BBAdMark.onPicked(sel, label, parentSel); } catch(e){}
+              try { window.BBAdMark.onPicked(sel, label, parentSel); } catch(e) {}
             }
           }
-          function block(e) {
-            try { e.preventDefault(); } catch(err){}
-            try { e.stopPropagation(); } catch(err){}
-            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err){}
-            if (e.type === 'touchmove') return false;
-            var x = null, y = null;
-            if (e.touches && e.touches.length) { x = e.touches[0].clientX; y = e.touches[0].clientY; }
-            else if (e.changedTouches && e.changedTouches.length) { x = e.changedTouches[0].clientX; y = e.changedTouches[0].clientY; }
-            else if (typeof e.clientX === 'number') { x = e.clientX; y = e.clientY; }
-            var target = e.target || null;
-            if (x !== null) {
-              try { target = document.elementFromPoint(x, y) || target; } catch(err){}
-            }
-            setTimeout(function(){ pick(target, x, y); }, 0);
-            return false;
+          function schedulePick(x, y, target) {
+            setTimeout(function(){ pick(x, y, target); }, 0);
+          }
+          function onDown(e) {
+            var p = pointOf(e);
+            if (p) { downX = p.x; downY = p.y; moved = false; downAt = Date.now(); }
+            try { e.stopPropagation(); } catch(err) {}
+            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err) {}
+          }
+          function onMove(e) {
+            var p = pointOf(e);
+            if (p && (Math.abs(p.x - downX) > 10 || Math.abs(p.y - downY) > 10)) moved = true;
+            try { e.stopPropagation(); } catch(err) {}
+            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err) {}
+          }
+          function onUp(e) {
+            var p = pointOf(e);
+            try { e.preventDefault(); } catch(err) {}
+            try { e.stopPropagation(); } catch(err) {}
+            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err) {}
+            if (moved) return;
+            if (Date.now() - downAt > 1200) return;
+            schedulePick(p ? p.x : null, p ? p.y : null, e.target || null);
+          }
+          function onClickBlock(e) {
+            try { e.preventDefault(); } catch(err) {}
+            try { e.stopPropagation(); } catch(err) {}
+            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err) {}
+          }
+          function clearHints() {
+            try { if (hintLayer) hintLayer.textContent = ''; } catch(e) {}
+          }
+          function refreshHints() {
+            if (window.__bbAdPickDone || guidesHidden) return;
+            try {
+              ensureOverlay();
+              if (!hintLayer) return;
+              hintLayer.style.display = 'block';
+              var iw = viewW(), ih = viewH(), total = Math.max(1, iw * ih);
+              var all = document.querySelectorAll('body *');
+              var cands = [];
+              for (var i = 0; i < all.length && i < 3500; i++) {
+                var el = all[i];
+                if (!el || el.nodeType !== 1) continue;
+                if (isOurs(el)) continue;
+                var tag = (el.tagName || '').toUpperCase();
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'MAIN' || tag === 'ARTICLE') continue;
+                var idc = ((el.id || '') + ' ' + classStr(el)).trim();
+                var quick = !!(idc && AD_ATTR_RE.test(idc)) || tag === 'IFRAME' || tag === 'INS';
+                if (!quick) {
+                  try { var cs0 = getComputedStyle(el); if (cs0 && (cs0.position === 'fixed' || cs0.position === 'sticky')) quick = true; } catch(e) {}
+                }
+                if (!quick) continue;
+                var info = scoreOf(el);
+                if (info.score < 5) continue;
+                var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!r || r.width < 12 || r.height < 12) continue;
+                var vw = Math.max(0, Math.min(r.right, iw) - Math.max(r.left, 0));
+                var vh = Math.max(0, Math.min(r.bottom, ih) - Math.max(r.top, 0));
+                if (vw * vh < 350) continue;
+                cands.push({ el: el, score: info.score, area: vw * vh, r: { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, tag: tag });
+              }
+              cands.sort(function(a, b) { return (b.area - a.area) || (b.score - a.score); });
+              var picked = [];
+              for (var c = 0; c < cands.length && picked.length < 8; c++) {
+                var cand = cands[c];
+                var dup = false;
+                for (var d = 0; d < picked.length; d++) {
+                  try { if (picked[d].el.contains(cand.el) || cand.el.contains(picked[d].el)) { dup = true; break; } } catch(e) {}
+                }
+                if (!dup) picked.push(cand);
+              }
+              var frag = document.createDocumentFragment();
+              for (var k = 0; k < picked.length; k++) {
+                var it = picked[k];
+                var rr = it.r;
+                var left = Math.max(0, rr.left);
+                var top = Math.max(0, rr.top);
+                var right = Math.min(iw, rr.right);
+                var bottom = Math.min(ih, rr.bottom);
+                if (right - left < 8 || bottom - top < 8) continue;
+                var hb = document.createElement('div');
+                hb.className = '__cryndal_ad_hint_box';
+                hb.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483644;border:2px dashed #f59e0b;background:rgba(245,158,11,0.09);box-sizing:border-box;border-radius:4px;left:' + left + 'px;top:' + top + 'px;width:' + (right - left) + 'px;height:' + (bottom - top) + 'px;';
+                var lbl = document.createElement('div');
+                lbl.style.cssText = 'position:absolute;left:0;top:0;background:#f59e0b;color:#111;font:700 9px/1.2 system-ui,-apple-system,sans-serif;padding:2px 5px;border-radius:0 0 4px 0;pointer-events:none;';
+                lbl.textContent = 'AD?';
+                hb.appendChild(lbl);
+                frag.appendChild(hb);
+                if (it.tag === 'IFRAME') {
+                  var sh = document.createElement('div');
+                  sh.className = '__cryndal_ad_hint_shield';
+                  sh.style.cssText = 'position:fixed;pointer-events:auto;z-index:2147483645;background:transparent;left:' + left + 'px;top:' + top + 'px;width:' + (right - left) + 'px;height:' + (bottom - top) + 'px;';
+                  sh.__bbAdTarget = it.el;
+                  frag.appendChild(sh);
+                }
+              }
+              hintLayer.textContent = '';
+              hintLayer.appendChild(frag);
+            } catch(e) {}
+          }
+          function scheduleHints() {
+            if (hintPending) return;
+            hintPending = true;
+            setTimeout(function(){ hintPending = false; refreshHints(); }, 150);
           }
           var opts = { capture: true, passive: false };
-          window.addEventListener('pointerdown', block, opts);
-          window.addEventListener('pointerup', block, opts);
-          window.addEventListener('touchstart', block, opts);
-          window.addEventListener('touchend', block, opts);
-          window.addEventListener('mousedown', block, opts);
-          window.addEventListener('mouseup', block, opts);
-          window.addEventListener('click', block, opts);
-          window.addEventListener('touchmove', block, opts);
-          window.addEventListener('scroll', drawBox, true);
-          window.addEventListener('resize', drawBox, true);
+          window.addEventListener('pointerdown', onDown, opts);
+          window.addEventListener('pointermove', onMove, opts);
+          window.addEventListener('pointerup', onUp, opts);
+          window.addEventListener('touchstart', onDown, opts);
+          window.addEventListener('touchmove', onMove, opts);
+          window.addEventListener('touchend', onUp, opts);
+          window.addEventListener('mousedown', onDown, opts);
+          window.addEventListener('mousemove', onMove, opts);
+          window.addEventListener('mouseup', onUp, opts);
+          window.addEventListener('click', onClickBlock, opts);
+          window.addEventListener('dblclick', onClickBlock, opts);
+          window.addEventListener('auxclick', onClickBlock, opts);
+          window.addEventListener('contextmenu', onClickBlock, opts);
+          window.addEventListener('scroll', scheduleHints, true);
+          window.addEventListener('resize', scheduleHints, true);
+          window.__bbAdPickDone = false;
+          ensureOverlay();
+          refreshHints();
+          hintTimer = setInterval(function(){
+            if (!window.__bbAdPickDone && !document.hidden) refreshHints();
+          }, 2400);
           window.__bbAdPick = {
             destroy: function() {
               try {
-                window.removeEventListener('pointerdown', block, opts);
-                window.removeEventListener('pointerup', block, opts);
-                window.removeEventListener('touchstart', block, opts);
-                window.removeEventListener('touchend', block, opts);
-                window.removeEventListener('mousedown', block, opts);
-                window.removeEventListener('mouseup', block, opts);
-                window.removeEventListener('click', block, opts);
-                window.removeEventListener('touchmove', block, opts);
-                window.removeEventListener('scroll', drawBox, true);
-                window.removeEventListener('resize', drawBox, true);
-              } catch(e){}
+                window.removeEventListener('pointerdown', onDown, opts);
+                window.removeEventListener('pointermove', onMove, opts);
+                window.removeEventListener('pointerup', onUp, opts);
+                window.removeEventListener('touchstart', onDown, opts);
+                window.removeEventListener('touchmove', onMove, opts);
+                window.removeEventListener('touchend', onUp, opts);
+                window.removeEventListener('mousedown', onDown, opts);
+                window.removeEventListener('mousemove', onMove, opts);
+                window.removeEventListener('mouseup', onUp, opts);
+                window.removeEventListener('click', onClickBlock, opts);
+                window.removeEventListener('dblclick', onClickBlock, opts);
+                window.removeEventListener('auxclick', onClickBlock, opts);
+                window.removeEventListener('contextmenu', onClickBlock, opts);
+                window.removeEventListener('scroll', scheduleHints, true);
+                window.removeEventListener('resize', scheduleHints, true);
+                if (hintTimer) { clearInterval(hintTimer); hintTimer = null; }
+              } catch(e) {}
               hideOverlays();
-              try { if (boxEl && boxEl.parentNode) boxEl.parentNode.removeChild(boxEl); } catch(e){}
-              try { if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl); } catch(e){}
-              boxEl = null; chipEl = null; pickedEl = null;
+              try { if (boxEl && boxEl.parentNode) boxEl.parentNode.removeChild(boxEl); } catch(e) {}
+              try { if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl); } catch(e) {}
+              try { if (hintLayer && hintLayer.parentNode) hintLayer.parentNode.removeChild(hintLayer); } catch(e) {}
+              boxEl = null; chipEl = null; hintLayer = null; pickedEl = null;
             },
             repick: function() {
               window.__bbAdPickDone = false;
               pickedEl = null;
               lastPickAt = 0;
               hideOverlays();
+              refreshHints();
+            },
+            refresh: function() { refreshHints(); },
+            hideGuides: function() {
+              guidesHidden = true;
+              clearHints();
+              hideOverlays();
+              try { if (hintLayer) hintLayer.style.display = 'none'; } catch(e) {}
+            },
+            showGuides: function() {
+              guidesHidden = false;
+              try { if (hintLayer) hintLayer.style.display = 'block'; } catch(e) {}
+              refreshHints();
             }
           };
         })();
@@ -5122,23 +5725,52 @@ return out.slice(0, 60);""",
         _markAdActive.value = true
         _pendingAdRule.value = null
         _lastBlockedAdRule.value = null
+        _adPreviewActive.value = false
         wv.evaluateJavascript(adPickJs, null)
     }
 
     fun pickAdAgain() {
         val wv = activeWebView() ?: return
         _pendingAdRule.value = null
+        _adPreviewActive.value = false
         wv.evaluateJavascript(
-            "if(window.__bbAdPick){window.__bbAdPick.repick();}else{window.__bbAdPickDone=false;}",
+            "(function(){try{var s=document.getElementById('__cryndal_ad_preview');if(s&&s.parentNode)s.parentNode.removeChild(s);}catch(e){}if(window.__bbAdPick){window.__bbAdPick.repick();}else{window.__bbAdPickDone=false;}})();",
             null
         )
+    }
+
+    private fun previewClearJs(): String =
+        "(function(){try{var s=document.getElementById('__cryndal_ad_preview');if(s&&s.parentNode)s.parentNode.removeChild(s);if(window.__bbAdPick&&window.__bbAdPick.showGuides)window.__bbAdPick.showGuides();}catch(e){}})();"
+
+    private fun clearAdPreview(view: WebView? = activeWebView()) {
+        _adPreviewActive.value = false
+        try {
+            view?.evaluateJavascript(previewClearJs(), null)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun previewPendingAd() {
+        val rule = _pendingAdRule.value ?: return
+        val wv = activeWebView() ?: return
+        if (_adPreviewActive.value) {
+            clearAdPreview(wv)
+            return
+        }
+        val sel = rule.selector.trim()
+        if (sel.isEmpty()) return
+        _adPreviewActive.value = true
+        val css = JSONObject.quote(sel + "{display:none !important;}")
+        val js = "(function(){try{var s=document.getElementById('__cryndal_ad_preview');if(!s){s=document.createElement('style');s.id='__cryndal_ad_preview';(document.head||document.documentElement).appendChild(s);}s.textContent=$css;if(window.__bbAdPick&&window.__bbAdPick.hideGuides)window.__bbAdPick.hideGuides();}catch(e){}})();"
+        wv.evaluateJavascript(js, null)
     }
 
     fun stopMarkAsAd() {
         _markAdActive.value = false
         _pendingAdRule.value = null
+        _adPreviewActive.value = false
         activeWebView()?.evaluateJavascript(
-            "(function(){try{if(window.__bbAdPick){window.__bbAdPick.destroy();}window.__bbAdPick=null;window.__bbAdPickDone=false;}catch(e){}})();",
+            "(function(){try{var s=document.getElementById('__cryndal_ad_preview');if(s&&s.parentNode)s.parentNode.removeChild(s);if(window.__bbAdPick){window.__bbAdPick.destroy();}window.__bbAdPick=null;window.__bbAdPickDone=false;}catch(e){}})();",
             null
         )
     }
@@ -5465,17 +6097,20 @@ return out.slice(0, 60);""",
     }
 
     fun playInPlayer() {
+        if (!prefs.getBoolean("video_player", true)) return
         val wv = activeWebView() ?: return
         wv.evaluateJavascript(MediaFinder.JS) { value ->
             val seen = LinkedHashSet<String>()
             val vids = mutableListOf<MediaCandidate>()
             for (u in sniffedList(wv)) {
+                if (isLikelyAdMediaUrl(u)) continue
                 val k = MediaFinder.classifyUrl(u) ?: "video"
                 if ((k == "video" || k == "stream") && seen.add(u)) {
                     vids.add(MediaCandidate(u, k, prettyUrl(u), ""))
                 }
             }
             for (m in MediaFinder.parse(value)) {
+                if (isLikelyAdMediaUrl(m.url)) continue
                 if ((m.kind == "video" || m.kind == "stream") && seen.add(m.url)) {
                     vids.add(m)
                 }
@@ -5487,6 +6122,23 @@ return out.slice(0, 60);""",
             } else {
                 _videoPlayerPicker.value = vids
             }
+        }
+    }
+
+    fun grabVideoManually() {
+        if (!prefs.getBoolean("video_player", true)) return
+        val wv = activeWebView() ?: return
+        val u = activeHolder()?.url ?: wv.url.orEmpty()
+        if (!isRealPage(u)) {
+            _toastEvents.tryEmit(Lang.t("এই পেজে ভিডিও পাওয়া যায়নি"))
+            return
+        }
+        injectPlayer(wv)
+        wv.evaluateJavascript(
+            "(function(){try{if(window.__bbGrabVideo)return window.__bbGrabVideo()===true;return false;}catch(e){return false;}})();"
+        ) { raw ->
+            val opened = raw == "true"
+            if (!opened) playInPlayer()
         }
     }
 
@@ -5506,12 +6158,17 @@ return out.slice(0, 60);""",
         val ref = if (remote) (activeHolder()?.url ?: url) else ""
         val ck = if (remote) cookiesForPlayer(url, ref) else ""
         val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
+        val pageAgent = try {
+            activeWebView()?.settings?.userAgentString
+        } catch (_: Exception) {
+            null
+        }
         _popupPlayer.value = PlayerLaunchRequest(
             url = url,
             title = name,
             cookie = ck,
             referer = ref,
-            agent = customAgent ?: uaMobile,
+            agent = customAgent ?: pageAgent?.takeIf { it.isNotBlank() } ?: uaMobile,
             audioUrl = audioUrl
         )
     }
@@ -5519,14 +6176,24 @@ return out.slice(0, 60);""",
     private fun cookiesForPlayer(mediaUrl: String, referer: String): String {
         return try {
             val cm = CookieManager.getInstance()
-            val primary = cm.getCookie(mediaUrl).orEmpty()
-            if (primary.isNotBlank()) {
-                primary
-            } else if (referer.startsWith("http://") || referer.startsWith("https://")) {
-                cm.getCookie(referer).orEmpty()
-            } else {
-                ""
+            val pairs = LinkedHashMap<String, String>()
+            fun addCookies(raw: String) {
+                for (part in raw.split(';')) {
+                    val t = part.trim()
+                    val eq = t.indexOf('=')
+                    if (eq > 0) {
+                        val k = t.substring(0, eq).trim()
+                        if (k.isNotEmpty() && !pairs.containsKey(k)) {
+                            pairs[k] = t.substring(eq + 1).trim()
+                        }
+                    }
+                }
             }
+            addCookies(cm.getCookie(mediaUrl).orEmpty())
+            if (referer.startsWith("http://") || referer.startsWith("https://")) {
+                addCookies(cm.getCookie(referer).orEmpty())
+            }
+            pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
         } catch (_: Exception) {
             ""
         }
@@ -6083,12 +6750,52 @@ return out.slice(0, 60);""",
         return "$title.mp4"
     }
 
+    private val adMediaHosts = listOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+        "imasdk.googleapis.com", "adsrvr.org", "adnxs.com", "pubmatic.com", "rubiconproject.com",
+        "criteo.com", "taboola.com", "outbrain.com", "mgid.com", "propellerads.com", "popads.net",
+        "onclickads.net", "popcash.net", "adsterra.com", "hilltopads.net", "juicyads.com",
+        "exoclick.com", "exosrv.com", "trafficjunky.net", "trafficstars.com", "bidvertiser.com",
+        "revcontent.com", "zergnet.com", "adform.net", "smartadserver.com", "spotxchange.com",
+        "springserve.com", "aniview.com", "connatix.com", "teads.tv", "vidoomy.com", "primis.tech",
+        "media.net", "clickadu.com", "adcash.com", "a-ads.com", "adroll.com", "yieldmo.com"
+    )
+
+    private val adMediaPathRegex = Regex(
+        "(^|[/_.?=&-])(ads?|advert(isement|ising)?|adserver|adservice|adunit|adtag|ad_tag|adslot|ad_slot|" +
+            "vast|vmap|vpaid|preroll|midroll|postroll|pre-roll|videoad|video-ad|banner-ad|ad_type|ad_slot|" +
+            "googleads|adsbygoogle|ad_break|adbreak)([/_.?=&-]|$)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val adMediaHostPrefixRegex = Regex(
+        "^(ads?|adserver|adservice|adunit|adtag|adslot|vast|preroll|adsrv|adx|ad[-.]?server)[.-]",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun isLikelyAdMediaUrl(raw: String?): Boolean {
+        val u = (raw ?: return false).trim().lowercase(Locale.US)
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return false
+        val host = try {
+            Uri.parse(u).host.orEmpty().lowercase(Locale.US)
+        } catch (_: Exception) {
+            ""
+        }
+        if (host.isNotEmpty()) {
+            if (adMediaHosts.any { host == it || host.endsWith(".$it") }) return true
+            if (adMediaHostPrefixRegex.containsMatchIn(host)) return true
+        }
+        val pathAndQuery = u.substringAfter("://", "").substringAfter('/', "")
+        return adMediaPathRegex.containsMatchIn(pathAndQuery)
+    }
+
     private fun noteMedia(view: WebView?, url: String?) {
         if (view == null || url == null) return
         val u = url.substringBefore('#')
         val low = u.lowercase(Locale.US)
         val path = low.substringBefore('?')
         if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".cmfv") || path.endsWith(".cmfa")) return
+        if (isLikelyAdMediaUrl(u)) return
         if ("googlevideo.com/videoplayback" in low && ("&range=" in low || "?range=" in low)) return
         val kind = MediaFinder.classifyUrl(u)
         val isPlayableMedia = kind == "video" || kind == "stream" || kind == "audio"
@@ -6116,7 +6823,7 @@ return out.slice(0, 60);""",
     }
 
     private fun sniffedBest(view: WebView?): String? {
-        val all = sniffedList(view)
+        val all = sniffedList(view).filter { !isLikelyAdMediaUrl(it) }
         val streams = all.filter { u ->
             val p = u.lowercase(Locale.US).substringBefore('?')
             p.endsWith(".m3u8") || p.endsWith(".mpd")
@@ -6330,9 +7037,15 @@ return out.slice(0, 60);""",
             var u = url.trim()
             if (u.startsWith("blob:") || u.startsWith("mediasource:")) {
                 val fallback = u.substringAfter(':').trim()
-                    .takeIf { it.startsWith("http://") || it.startsWith("https://") }
-                u = sniffedBest(page) ?: sniffedBest(activeWebView()) ?: fallback ?: return false
+                    .takeIf { (it.startsWith("http://") || it.startsWith("https://")) && !isLikelyAdMediaUrl(it) }
+                val sniffed = sniffedBest(page) ?: sniffedBest(activeWebView())
+                u = when {
+                    fallback != null -> fallback
+                    sniffed != null && !isLikelyAdMediaUrl(sniffed) -> sniffed
+                    else -> return false
+                }
             }
+            if (isLikelyAdMediaUrl(u)) return false
             if (!u.startsWith("https://") && !u.startsWith("http://")) return false
             val target = u
             val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
@@ -6351,6 +7064,23 @@ return out.slice(0, 60);""",
             viewModelScope.launch(Dispatchers.Main) {
                 val host = adRuleHostFromUrl(page.url) ?: return@launch
                 if (!_markAdActive.value) return@launch
+                if (_adPreviewActive.value) {
+                    _adPreviewActive.value = false
+                    try {
+                        page.evaluateJavascript(
+                            "(function(){try{var s=document.getElementById('__cryndal_ad_preview');if(s&&s.parentNode)s.parentNode.removeChild(s);}catch(e){}})();",
+                            null
+                        )
+                        try {
+                            page.evaluateJavascript(
+                                "try{if(window.__bbAdPick&&window.__bbAdPick.showGuides)window.__bbAdPick.showGuides();}catch(e){}",
+                                null
+                            )
+                        } catch (_: Exception) {
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
                 _pendingAdRule.value = AdRuleCandidate(
                     host = host,
                     selector = sel,

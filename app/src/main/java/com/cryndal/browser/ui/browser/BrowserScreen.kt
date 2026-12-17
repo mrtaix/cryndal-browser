@@ -44,6 +44,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -231,6 +232,7 @@ fun BrowserScreen(
     val readAloud by viewModel.readAloud.collectAsState()
     val markAdActive by viewModel.markAdActive.collectAsState()
     val pendingAdRule by viewModel.pendingAdRule.collectAsState()
+    val adPreviewActive by viewModel.adPreviewActive.collectAsState()
     val lastBlockedAdRule by viewModel.lastBlockedAdRule.collectAsState()
     val popupPlayer by viewModel.popupPlayer.collectAsState()
     val aiChatSessions by viewModel.aiChatSessions.collectAsState()
@@ -1166,102 +1168,78 @@ fun BrowserScreen(
                 }
             }
 
-            // Mark as Ad Floating Banner / Selector Confirmation
+            // Mark as Ad — compact controls only (tap the ad, optionally Preview, then Done)
             if (markAdActive) {
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(50),
                     color = cs.errorContainer,
-                    shadowElevation = 8.dp,
+                    shadowElevation = 6.dp,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 14.dp, vertical = 14.dp)
-                        .widthIn(max = 560.dp)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
                         .testTag("mark_ad_banner")
                 ) {
-                    val rule = pendingAdRule
-                    if (rule != null) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Block this element on ${rule.host}?",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = cs.onErrorContainer
-                            )
-                            if (rule.label.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.padding(start = 6.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (pendingAdRule != null) {
+                            TextButton(
+                                onClick = viewModel::previewPendingAd,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("mark_ad_preview_button")
+                            ) {
                                 Text(
-                                    text = rule.label,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onErrorContainer,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                                    text = if (adPreviewActive) "Previewing" else "Preview",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = cs.onErrorContainer
                                 )
                             }
-                            Text(
-                                text = rule.selector,
-                                fontFamily = JetBrainsMonoFamily,
-                                fontSize = 11.sp,
-                                color = cs.onErrorContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                TextButton(onClick = viewModel::pickAdAgain) {
-                                    Text("Pick again", color = cs.onErrorContainer)
-                                }
-                                TextButton(onClick = viewModel::stopMarkAsAd) {
-                                    Text(Lang.t("বাতিল"), color = cs.onErrorContainer)
-                                }
-                                if (rule.parentSelector.isNotBlank()) {
-                                    Spacer(Modifier.width(4.dp))
-                                    TextButton(
-                                        onClick = { viewModel.confirmPendingAdRule(useParent = true) },
-                                        modifier = Modifier.testTag("mark_ad_block_parent")
-                                    ) {
-                                        Text("Hide parent block", color = cs.onErrorContainer)
-                                    }
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Button(
-                                    onClick = { viewModel.confirmPendingAdRule(useParent = false) },
-                                    modifier = Modifier.testTag("mark_ad_block_element")
-                                ) {
-                                    Text("Block")
-                                }
-                            }
+                            Spacer(Modifier.width(2.dp))
                         }
-                    } else {
-                        Row(
+                        Button(
+                            onClick = {
+                                if (pendingAdRule != null) viewModel.confirmPendingAdRule(useParent = false)
+                                else viewModel.stopMarkAsAd()
+                            },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .height(34.dp)
+                                .testTag("mark_ad_done_button")
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_ad_mark),
-                                contentDescription = null,
-                                tint = cs.onErrorContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
                             Text(
-                                text = "Tap any banner or element on the page to hide it",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onErrorContainer,
-                                modifier = Modifier.weight(1f)
+                                text = "Done",
+                                style = MaterialTheme.typography.labelMedium
                             )
-                            TextButton(onClick = viewModel::stopMarkAsAd) {
-                                Text("Done", color = cs.onErrorContainer)
-                            }
                         }
                     }
+                }
+            }
+
+            // Manual popup-player trigger (small floating button on real pages)
+            if (isRealActivePage && popupPlayer == null && overlay == BrowserOverlay.NONE &&
+                !markAdActive && !findVisible && !isFullscreenBrowser && !isUrlFocused &&
+                videoPlayerPicker == null
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 16.dp)
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(cs.primaryContainer.copy(alpha = 0.94f))
+                        .clickable { viewModel.grabVideoManually() }
+                        .testTag("manual_popup_player_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_play_circle),
+                        contentDescription = "Play video in popup",
+                        tint = cs.onPrimaryContainer,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
 

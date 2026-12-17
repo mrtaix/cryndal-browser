@@ -950,11 +950,12 @@ class CryndalAiRepository : AiRepository {
             "You can operate the browser directly by emitting action blocks in this exact format:\n" +
             "<action>{\"tool\":\"run_js\",\"args\":{\"code\":\"return document.title\"}}</action>\n" +
             "You may emit one or more action blocks. After each round the browser executes them and sends you the results as the next user message. " +
-            "Continue calling tools until the user's task is fully done, then give a concise final answer WITHOUT any <action> blocks.\n" +
+            "Work deeply and autonomously: chain as many rounds and tool calls as needed (inspect -> act -> verify -> fix) until the user's task is really completed, " +
+            "then give a concise final answer WITHOUT any <action> blocks.\n" +
             "Available tools:\n" +
             "- get_page {} : active tab title, url, visible text excerpt, links and media sources.\n" +
             "- read_page {\"maxChars\":6000} : visible text of the active page.\n" +
-            "- run_js {\"code\":\"...\"} : run JavaScript in the active page. The code is the body of an async function; use `return` to return a JSON-serializable value. Powerful for clicking, filling forms, extracting data and automating the page.\n" +
+            "- run_js {\"code\":\"...\"} : run JavaScript in the active page. The code is the body of an async function; use `return` to return a JSON-serializable value. Powerful for clicking, filling forms, extracting data, detecting and removing overlays, and automating the page.\n" +
             "- create_script {\"name\":\"...\",\"code\":\"...\",\"css\":\"...\",\"matches\":[\"*://example.com/*\"],\"runNow\":true} : create and install a persistent userscript (wraps code with GM helpers), optionally applying CSS and running it immediately on the current page. Use this when the user asks to automate/change a site permanently.\n" +
             "- list_scripts {} : list installed userscripts.\n" +
             "- navigate {\"url\":\"https://...\"} : load a URL in the active tab.\n" +
@@ -962,15 +963,20 @@ class CryndalAiRepository : AiRepository {
             "- list_tabs {} : list open tabs.\n" +
             "- sniff_media {} : list network-sniffed video/stream/audio URLs on the active page.\n" +
             "- play_video {\"url\":\"...\"} : play a video/stream in the in-page popup player (url optional; auto-picks the best detected video).\n" +
-            "- mark_as_ad {} : start the interactive element picker so the user can tap an ad to hide it.\n" +
-            "- block_selector {\"selector\":\"div.ad\",\"parent\":false} : block matching element(s) on the current site using an ad rule.\n" +
+            "- auto_block_ads {\"dryRun\":false,\"minScore\":6,\"limit\":12} : automatically detect and block ad containers, ad iframes, popups, fullscreen/invisible ad overlays and banners on the current site. Saves CSS ad rules and applies them immediately.\n" +
+            "- scan_ads {\"minScore\":5} : inspect and list detected ad candidates WITHOUT blocking.\n" +
+            "- block_selector {\"selector\":\"div.ad\",\"parent\":false} : block matching element(s) on the current site using an ad rule. Use this for any specific elements you found via run_js.\n" +
             "- list_ad_rules {} : list blocked CSS selectors for the current site.\n" +
             "- clear_ad_rules {} : remove all ad rules for the current site.\n" +
             "- scroll {\"to\":\"top\"|\"bottom\"|\"down\"|\"up\",\"amount\":600} : scroll the page.\n" +
             "- click {\"selector\":\"css selector\"} : click an element (falls back to text match with click_text).\n" +
             "- fill {\"selector\":\"css\",\"value\":\"text\",\"submit\":false} : fill an input/textarea/select.\n" +
             "- download {\"url\":\"https://...\"} : start downloading a file/media URL with the browser downloader.\n" +
+            "- start_ad_picker {} : ONLY for when the user explicitly asks to choose/tap elements by hand. This just opens a manual picker and does NOT block anything by itself.\n" +
             "Rules: inspect before acting when unsure; never claim an action succeeded without calling the tool. " +
+            "IMPORTANT ad-blocking rule: when the user asks you to block, hide or remove ads, popups or overlays, do it YOURSELF — call auto_block_ads first, then verify with run_js (check remaining ad iframes/banners/overlays), use run_js + block_selector for anything left, and repeat until the page is clean. " +
+            "Do NOT call start_ad_picker for those requests; the user wants you to act, not to hand them a tool. " +
+            "For other tasks, take the actual actions (click, fill, navigate, extract) and verify the result instead of only describing them. " +
             "Do not perform destructive or financial actions without explicit user confirmation. Keep action JSON valid and compact."
 
     private fun systemPromptFor(thinkingLevel: AiThinkingLevel): String = when (thinkingLevel) {
