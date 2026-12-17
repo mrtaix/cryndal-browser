@@ -2571,7 +2571,10 @@ fun AiAssistantSheet(
                         Lang.t("সহজ ব্যাখ্যা") to Lang.t("এই পেজের বিষয়টি একদম সহজ ভাষায় বুঝিয়ে দাও।"),
                         Lang.t("মূল পেজ অনুবাদ") to Lang.t("এই পেজের মূল লেখাটি আমার ভাষায় অনুবাদ ও সারসংক্ষেপ করো।"),
                         Lang.t("তথ্য ও উপাত্ত") to Lang.t("এই পেজ থেকে সব গুরুত্বপূর্ণ তথ্য, সংখ্যা, তারিখ ও নাম বের করে দাও।"),
-                        Lang.t("ভালো-মন্দ বিশ্লেষণ") to Lang.t("এই পেজের তথ্যের ভালো দিক, সীমাবদ্ধতা ও নির্ভরযোগ্যতা বিশ্লেষণ করো।")
+                        Lang.t("ভালো-মন্দ বিশ্লেষণ") to Lang.t("এই পেজের তথ্যের ভালো দিক, সীমাবদ্ধতা ও নির্ভরযোগ্যতা বিশ্লেষণ করো।"),
+                        "Play video" to "Find the video or HLS stream on this page and play it in the popup player.",
+                        "Hide ads" to "Find the annoying ad or popup elements on this page and hide them with an ad rule.",
+                        "Write script" to "Write and install a userscript for this website that improves it, then run it now."
                     )
                 } else {
                     listOf(

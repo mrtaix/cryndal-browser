@@ -92,6 +92,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import com.cryndal.browser.R
 import com.cryndal.browser.core.Lang
 import com.cryndal.browser.ui.browser.PlayerLaunchRequest
@@ -199,7 +200,14 @@ private fun buildPopupExoPlayer(
             onError(error, player.currentPosition.coerceAtLeast(0L))
         }
     })
-    player.setMediaItem(popupMediaItem(request.url))
+    if (request.audioUrl.isNotEmpty()) {
+        val msFactory = DefaultMediaSourceFactory(dsFactory)
+        val vSrc = msFactory.createMediaSource(popupMediaItem(request.url))
+        val aSrc = msFactory.createMediaSource(popupMediaItem(request.audioUrl))
+        player.setMediaSource(MergingMediaSource(vSrc, aSrc))
+    } else {
+        player.setMediaItem(popupMediaItem(request.url))
+    }
     player.playbackParameters = PlaybackParameters(1f)
     if (resumeMs > 0) player.seekTo(resumeMs)
     player.prepare()
