@@ -225,6 +225,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val badAds = HashSet<String>()
 
     private var themeHex = ThemeHexSpec()
+    private var uaWebView: String = ""
     private var uaMobile: String = ""
     private var uaDesktop: String =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -596,6 +597,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         } catch (_: Exception) {
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
         }
+        uaWebView = rawUa
         uaMobile = cleanWebViewUserAgent(rawUa)
         val chromeVer = Regex("Chrome/(\\d+\\.\\d+\\.\\d+\\.\\d+)").find(uaMobile)?.groupValues?.getOrNull(1)
             ?: "134.0.0.0"
@@ -6269,10 +6271,14 @@ return out.slice(0, 60);""",
         } catch (_: Exception) {
             null
         }
-        val agent = customAgent?.takeIf { it.isNotBlank() }
+        val rawAgent = customAgent?.takeIf { it.isNotBlank() }
             ?: meta?.userAgent?.takeIf { it.isNotBlank() }
             ?: pageAgent?.takeIf { it.isNotBlank() }
             ?: uaMobile
+        // cleanWebViewUserAgent strips "; wv)" and "Version/x.y"; Cloudflare-fronted
+        // media CDNs answer 403 to that Chrome-looking UA from ExoPlayer/HttpURLConnection.
+        // Keep the real WebView UA when the default cleaned mobile UA would be sent.
+        val agent = if (rawAgent == uaMobile && uaWebView.isNotBlank()) uaWebView else rawAgent
         val org = origin.ifBlank { meta?.origin.orEmpty() }.ifBlank {
             if (remote) originOfUrl(ref) else ""
         }
