@@ -1,13 +1,11 @@
 # Copyright © 2026 Cryndal Software
 #
-# This Source Code Form is subject to the terms of the Mozilla Public License,
-# v. 2.0. If a copy of the MPL was not distributed with this file, You can
-# obtain one at https://mozilla.org/MPL/2.0/.
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# The MPL-2.0 also grants the rights of the GNU GPL, LGPL and AGPL licences
-# under its Secondary Licences terms. Distributed as is, without warranty.
-# Cryndal Software, the Cryndal name and the Cryndal logo are trademarks of
-# Cryndal Software.
+# Fork workflow: builds a debug APK with a locally generated debug keystore,
+# so no upstream release secrets are needed.
 
 name: Build APK
 
@@ -21,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build release APK
+    name: Build debug APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -33,10 +31,13 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Gradle
+      - name: Set up Gradle with cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.9.3"
+          cache-disabled: false
+          cache-read-only: false
+          gradle-home-cache-cleanup: true
 
       - name: Install Android SDK packages
         run: |
@@ -45,31 +46,21 @@ jobs:
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           "$SDKM" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Write signing key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.CRYNDAL_KEYSTORE_BASE64 }}
+      - name: Create debug keystore
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::CRYNDAL_KEYSTORE_BASE64 secret is missing"
-            exit 1
-          fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cryndal-release.jks"
-          ls -l "$RUNNER_TEMP/cryndal-release.jks"
+          keytool -genkeypair -v -keystore debug.keystore -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Build release APK
-        env:
-          CRYNDAL_STORE_FILE: ${{ runner.temp }}/cryndal-release.jks
-          CRYNDAL_STORE_PASSWORD: ${{ secrets.CRYNDAL_KEYSTORE_PASSWORD }}
-          CRYNDAL_KEY_ALIAS: ${{ secrets.CRYNDAL_KEY_ALIAS }}
-          CRYNDAL_KEY_PASSWORD: ${{ secrets.CRYNDAL_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Package and verify APK
         run: |
           mkdir -p out
           VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
-          APK="out/CryndalBrowser-${VERSION}.apk"
-          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          APK="out/CryndalBrowser-debug-${VERSION}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
           BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n1)
           AAPT2="$BT/aapt2"
           APKSIGNER="$BT/apksigner"
@@ -84,7 +75,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: CryndalBrowser-release-apk
+          name: CryndalBrowser-debug-apk
           path: |
             out/*.apk
             out/SHA256SUMS.txt
