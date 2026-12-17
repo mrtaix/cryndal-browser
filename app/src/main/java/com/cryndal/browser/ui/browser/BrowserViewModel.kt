@@ -79,6 +79,7 @@ import androidx.lifecycle.viewModelScope
 import com.cryndal.browser.BuildConfig
 import com.cryndal.browser.MainActivity
 import com.cryndal.browser.R
+import com.cryndal.browser.ai.AiActionStep
 import com.cryndal.browser.ai.AiAttachment
 import com.cryndal.browser.ai.AiAttachmentHelper
 import com.cryndal.browser.ai.AiChatSession
@@ -124,6 +125,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -140,6 +142,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 data class ThemeHexSpec(
     val bgHex: String = "ffffff",
@@ -159,7 +162,8 @@ data class PlayerLaunchRequest(
     val cookie: String,
     val referer: String,
     val agent: String,
-    val audioUrl: String = ""
+    val audioUrl: String = "",
+    val startPositionMs: Long = 0L
 )
 
 data class PendingDownloadPerm(
@@ -460,6 +464,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _pendingAdRule = MutableStateFlow<AdRuleCandidate?>(null)
     val pendingAdRule: StateFlow<AdRuleCandidate?> = _pendingAdRule.asStateFlow()
 
+    private val _lastBlockedAdRule = MutableStateFlow<AdRuleCandidate?>(null)
+    val lastBlockedAdRule: StateFlow<AdRuleCandidate?> = _lastBlockedAdRule.asStateFlow()
+
     private val _aiChatSessions = MutableStateFlow<List<AiChatSession>>(emptyList())
     val aiChatSessions: StateFlow<List<AiChatSession>> = _aiChatSessions.asStateFlow()
 
@@ -492,6 +499,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _aiIncludePageContext = MutableStateFlow(true)
     val aiIncludePageContext: StateFlow<Boolean> = _aiIncludePageContext.asStateFlow()
+
+    private val aiJsWaiters = ConcurrentHashMap<String, kotlinx.coroutines.CancellableContinuation<String>>()
 
     private val _menuItems = MutableStateFlow<List<MenuConfigItem>>(emptyList())
     val menuItems: StateFlow<List<MenuConfigItem>> = _menuItems.asStateFlow()
@@ -541,6 +550,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _playerEvents = MutableSharedFlow<PlayerLaunchRequest>(extraBufferCapacity = 4)
     val playerEvents: SharedFlow<PlayerLaunchRequest> = _playerEvents.asSharedFlow()
+
+    private val _popupPlayer = MutableStateFlow<PlayerLaunchRequest?>(null)
+    val popupPlayer: StateFlow<PlayerLaunchRequest?> = _popupPlayer.asStateFlow()
 
     private val _apkInstallEvents = MutableSharedFlow<Uri>(extraBufferCapacity = 4)
     val apkInstallEvents: SharedFlow<Uri> = _apkInstallEvents.asSharedFlow()
@@ -861,6 +873,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             addJavascriptInterface(HomeBridge(this), "BBHome")
             addJavascriptInterface(PlayerBridge(this), "BBPlayer")
             addJavascriptInterface(AdMarkBridge(this), "BBAdMark")
+            addJavascriptInterface(AiBridge(), "BBAi")
             addJavascriptInterface(BlobDownloadBridge(), "BBBlob")
             addJavascriptInterface(NotifyBridge(h), "BBNotify")
             ExtensionsEngine.attachBridge(this) { newUrl ->
@@ -1109,6 +1122,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
             if (view != null && url != null && !isHomeUrl(url)) {
+                injectCustomAdRules(view, url)
                 injectPlayer(view)
                 if (prefs.getBoolean("js", true)) {
                     if (isRealPage(url)) {
@@ -3889,6 +3903,592 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private data class AiToolCall(val tool: String, val args: JSONObject)
+    private data class AiToolResult(val ok: Boolean, val summary: String, val detail: String)
+
+    private fun parseAiActions(text: String): List<AiToolCall> {
+        val out = mutableListOf<AiToolCall>()
+        val actionRegex = Regex("""<action>\s*([\s\S]*?)\s*</action>""", RegexOption.IGNORE_CASE)
+        for (m in actionRegex.findAll(text)) {
+            val raw = m.groupValues[1].trim()
+                .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            try {
+                val obj = JSONObject(raw)
+                val tool = obj.optString("tool", obj.optString("action", "")).trim()
+                if (tool.isNotEmpty()) {
+                    val args = obj.optJSONObject("args")
+                        ?: obj.optJSONObject("input")
+                        ?: JSONObject()
+                    out.add(AiToolCall(tool, args))
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (out.isEmpty()) {
+            val fenceRegex = Regex("""```(?:action|cryndal-action|tool)\s*([\s\S]*?)```""", RegexOption.IGNORE_CASE)
+            for (m in fenceRegex.findAll(text)) {
+                try {
+                    val obj = JSONObject(m.groupValues[1].trim())
+                    val tool = obj.optString("tool", obj.optString("action", "")).trim()
+                    if (tool.isNotEmpty()) {
+                        out.add(AiToolCall(tool, obj.optJSONObject("args") ?: JSONObject()))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return out
+    }
+
+    private fun stripAiActionBlocks(text: String): String {
+        var out = text.replace(Regex("""<action>[\s\S]*?</action>""", RegexOption.IGNORE_CASE), "")
+        out = out.replace(Regex("""```(?:action|cryndal-action|tool)\s*[\s\S]*?```""", RegexOption.IGNORE_CASE), "")
+        return out.trim()
+    }
+
+    private fun buildAgentFollowUpPrompt(
+        originalPrompt: String,
+        transcript: String,
+        steps: List<AiActionStep>
+    ): String = buildString {
+        appendLine("[Original user request]")
+        appendLine(originalPrompt)
+        appendLine()
+        appendLine("[Tool execution results]")
+        appendLine(transcript.trim().take(14_000))
+        appendLine("[End tool results]")
+        appendLine()
+        if (steps.isNotEmpty()) {
+            appendLine("Actions executed so far: " + steps.joinToString(", ") { it.tool })
+            appendLine()
+        }
+        append("Continue. If more browser actions are needed, emit more <action> blocks. Otherwise give the final answer to the user now, without any <action> blocks.")
+    }
+
+    private suspend fun runAiAgent(
+        cfg: AiConfigState,
+        title: String,
+        url: String,
+        pageText: String,
+        priorHistory: List<AiMessage>,
+        userPrompt: String,
+        attachments: List<AiAttachment>,
+        includePage: Boolean,
+        onProgress: (String) -> Unit
+    ): Pair<AiResponse, List<AiActionStep>> {
+        val steps = mutableListOf<AiActionStep>()
+        val transcript = StringBuilder()
+        var round = 0
+        var totalActions = 0
+        val maxRounds = 7
+        val maxActions = 16
+        var first = true
+        while (true) {
+            val promptForCall = if (first) userPrompt else buildAgentFollowUpPrompt(userPrompt, transcript.toString(), steps)
+            if (!first) {
+                onProgress(steps.joinToString("\n") { (if (it.ok) "✓ " else "✗ ") + it.tool + ": " + it.summary })
+            }
+            val reply = aiRepository.askPageAssistant(
+                config = cfg,
+                title = title,
+                url = url,
+                pageText = if (first) pageText else "",
+                history = priorHistory,
+                prompt = promptForCall,
+                attachments = if (first) attachments else emptyList(),
+                includePageContext = first && includePage,
+                onStreamChunk = { partial ->
+                    _aiStreamingText.value = partial
+                }
+            )
+            val calls = parseAiActions(reply.text)
+            if (calls.isEmpty()) {
+                val cleaned = stripAiActionBlocks(reply.text).ifBlank { reply.text.trim() }
+                return reply.copy(text = cleaned) to steps.toList()
+            }
+            if (round >= maxRounds || totalActions >= maxActions) {
+                val cleaned = stripAiActionBlocks(reply.text)
+                val note = "\n\n(Stopped after $totalActions tool action(s) to avoid an endless loop.)"
+                return reply.copy(text = (cleaned + note).trim()) to steps.toList()
+            }
+            for (call in calls.take(4)) {
+                if (totalActions >= maxActions) break
+                totalActions++
+                _aiStreamingText.value = "⚙ ${call.tool}…"
+                val res = executeAiTool(call.tool, call.args)
+                steps.add(
+                    AiActionStep(
+                        tool = call.tool,
+                        summary = res.summary,
+                        ok = res.ok,
+                        detail = res.detail.take(1200)
+                    )
+                )
+                transcript.append("\n[").append(totalActions).append("] ")
+                    .append(call.tool).append(" args=").append(call.args.toString().take(500)).append("\n")
+                    .append(if (res.ok) "OK: " else "ERROR: ").append(res.detail.take(3500)).append("\n")
+                onProgress(steps.joinToString("\n") { (if (it.ok) "✓ " else "✗ ") + it.tool + ": " + it.summary })
+            }
+            round++
+            first = false
+            // Only apply ad-hoc attachments on the first request; later rounds carry tool results.
+        }
+    }
+
+    private suspend fun evalJsAsync(code: String, timeoutMs: Long = 12_000L): String {
+        val wv = activeWebView() ?: return "ERROR: no active webpage"
+        val id = UUID.randomUUID().toString()
+        val idJson = JSONObject.quote(id)
+        val wrapped = """(function(){
+          var __id = $idJson;
+          function __send(ok, val) {
+            try {
+              if (window.BBAi && window.BBAi.onResult) window.BBAi.onResult(__id, ok ? '1' : '0', String(val === undefined ? 'undefined' : val));
+            } catch (e) {}
+          }
+          try {
+            (async function(){
+$code
+            })().then(function(v){
+              var out;
+              try { out = (typeof v === 'string') ? v : JSON.stringify(v); } catch (e) { out = String(v); }
+              if (out === undefined) out = 'undefined';
+              __send(true, out);
+            }, function(e){
+              __send(false, 'ERROR: ' + (e && e.message ? e.message : String(e)));
+            });
+          } catch (e) {
+            __send(false, 'ERROR: ' + (e && e.message ? e.message : String(e)));
+          }
+        })();"""
+        val result = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<String> { cont ->
+                aiJsWaiters[id] = cont
+                cont.invokeOnCancellation { aiJsWaiters.remove(id) }
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        wv.evaluateJavascript(wrapped, null)
+                    } catch (e: Exception) {
+                        aiJsWaiters.remove(id)
+                        if (cont.isActive) cont.resume("ERROR: " + (e.message ?: "evaluateJavascript failed"))
+                    }
+                }
+            }
+        }
+        return result ?: run {
+            aiJsWaiters.remove(id)
+            "ERROR: JavaScript timed out after ${timeoutMs / 1000}s"
+        }
+    }
+
+    private fun summarizeCode(code: String): String {
+        val oneLine = code.replace(Regex("\\s+"), " ").trim()
+        return oneLine.take(70) + if (oneLine.length > 70) "…" else ""
+    }
+
+    private suspend fun executeAiTool(rawTool: String, args: JSONObject): AiToolResult {
+        val tool = rawTool.trim().lowercase(Locale.US)
+        return try {
+            when (tool) {
+                "get_page", "page_info", "inspect_page" -> toolGetPage()
+                "read_page" -> toolReadPage(args)
+                "run_js", "eval_js", "execute_js", "run_script" -> toolRunJs(args)
+                "create_script", "install_script", "create_userscript" -> toolCreateScript(args)
+                "list_scripts", "list_userscripts" -> toolListScripts()
+                "navigate", "open_url", "go" -> toolNavigate(args)
+                "open_tab" -> toolOpenTab(args)
+                "list_tabs" -> toolListTabs()
+                "sniff_media", "find_media", "get_media" -> toolSniffMedia()
+                "play_video", "open_player" -> toolPlayVideo(args)
+                "mark_as_ad", "start_ad_picker" -> {
+                    startMarkAsAd()
+                    if (_markAdActive.value) {
+                        AiToolResult(
+                            true,
+                            "Element picker started",
+                            "The picker overlay is active on the active tab. Ask the user to tap the ad/element on the page, then confirm in the banner."
+                        )
+                    } else {
+                        AiToolResult(false, "Cannot start picker", "No real webpage is open in the active tab.")
+                    }
+                }
+                "block_selector", "block_element", "hide_element" -> {
+                    val sel = args.optString("selector", args.optString("css", "")).trim()
+                    if (sel.isEmpty()) {
+                        AiToolResult(false, "block_selector: missing selector", "Provide {\"selector\":\"css selector\"}")
+                    } else {
+                        val msg = blockSelectorOnCurrentPage(sel)
+                        AiToolResult(!msg.startsWith("ERROR:"), "Blocked $sel", msg)
+                    }
+                }
+                "list_ad_rules" -> {
+                    val rules = listAdRulesForCurrentPage()
+                    AiToolResult(true, "${rules.size} ad rule(s)", if (rules.isEmpty()) "(none)" else rules.joinToString("\n"))
+                }
+                "clear_ad_rules" -> {
+                    val msg = clearAdRulesForCurrentPage()
+                    AiToolResult(!msg.startsWith("ERROR:"), "Cleared ad rules", msg)
+                }
+                "scroll" -> toolScroll(args)
+                "click", "click_element" -> toolClick(args)
+                "fill", "fill_input", "type_text" -> toolFill(args)
+                "download", "download_url", "download_media" -> toolDownload(args)
+                else -> AiToolResult(
+                    false,
+                    "Unknown tool $rawTool",
+                    "Supported tools: get_page, read_page, run_js, create_script, list_scripts, navigate, open_tab, list_tabs, sniff_media, play_video, mark_as_ad, block_selector, list_ad_rules, clear_ad_rules, scroll, click, fill, download."
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AiToolResult(false, "$rawTool failed", e.localizedMessage ?: e.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun toolGetPage(): AiToolResult {
+        val js = """
+            var out = {
+              title: document.title || '',
+              url: location.href || '',
+              text: (document.body ? (document.body.innerText || '') : '').slice(0, 3500)
+            };
+            var links = [];
+            try {
+              var as = document.querySelectorAll('a[href]');
+              for (var i = 0; i < as.length && links.length < 40; i++) {
+                var a = as[i];
+                var h = a.href;
+                if (!h || !/^https?:/i.test(h)) continue;
+                var t = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+                links.push({ t: t, u: h.slice(0, 400) });
+              }
+            } catch (e) {}
+            out.links = links;
+            var media = [];
+            try {
+              var vs = document.querySelectorAll('video,audio,source');
+              for (var i = 0; i < vs.length && media.length < 20; i++) {
+                var v = vs[i];
+                var s = v.currentSrc || v.src || (v.getAttribute && (v.getAttribute('data-src') || v.getAttribute('data-hls'))) || '';
+                if (s) media.push(String(s).slice(0, 400));
+              }
+            } catch (e) {}
+            out.media = media;
+            var fields = [];
+            try {
+              var ins = document.querySelectorAll('input,textarea,select');
+              for (var i = 0; i < ins.length && fields.length < 30; i++) {
+                var el = ins[i];
+                fields.push({ tag: (el.tagName || '').toLowerCase(), type: el.type || '', name: el.name || '', id: el.id || '', placeholder: el.placeholder || '', label: (el.getAttribute('aria-label') || '').slice(0, 60) });
+              }
+            } catch (e) {}
+            out.fields = fields;
+            return out;
+        """.trimIndent()
+        val pageRes = evalJsAsync(js, 8000L)
+        val tabInfo = holders.take(12).joinToString("\n") { h ->
+            (if (h.id == _activeTabId.value) "* " else "- ") + h.title.ifBlank { prettyUrl(h.url) } + " | " + h.url
+        }
+        val ok = !pageRes.startsWith("ERROR:")
+        return AiToolResult(ok, "Read active page info", "$pageRes\n\n[Open tabs]\n$tabInfo".take(9000))
+    }
+
+    private suspend fun toolReadPage(args: JSONObject): AiToolResult {
+        val maxChars = args.optInt("maxChars", 6000).coerceIn(500, 20000)
+        val res = evalJsAsync(
+            "var t = document.body ? (document.body.innerText || '') : ''; return t.slice(0, $maxChars);",
+            8000L
+        )
+        val ok = !res.startsWith("ERROR:")
+        val label = if (res.length > maxChars) "Read ${maxChars} chars" else "Read ${res.length} chars"
+        return AiToolResult(ok, label, res.take(maxChars + 200))
+    }
+
+    private suspend fun toolRunJs(args: JSONObject): AiToolResult {
+        val code = args.optString("code", args.optString("script", "")).trim()
+        if (code.isEmpty()) return AiToolResult(false, "run_js: missing code", "Provide {\"code\":\"...\"}")
+        if (code.length > 60_000) return AiToolResult(false, "run_js: code too long", "Limit 60000 chars")
+        val res = evalJsAsync(code, 12_000L)
+        val ok = !res.startsWith("ERROR:")
+        return AiToolResult(ok, summarizeCode(code), res.take(6000))
+    }
+
+    private suspend fun toolCreateScript(args: JSONObject): AiToolResult {
+        val name = args.optString("name", "").trim().ifEmpty { "AI Script ${System.currentTimeMillis() % 100000}" }
+        val code = args.optString("code", args.optString("js", "")).trim()
+        val css = args.optString("css", "").trim()
+        if (code.isEmpty() && css.isEmpty()) {
+            return AiToolResult(false, "create_script: missing code", "Provide code and/or css")
+        }
+        val matches = mutableListOf<String>()
+        args.optJSONArray("matches")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val m = arr.optString(i, "").trim()
+                if (m.isNotEmpty()) matches.add(m)
+            }
+        }
+        args.optString("match", "").trim().takeIf { it.isNotEmpty() }?.let { matches.add(it) }
+        if (matches.isEmpty()) {
+            val host = adRuleHostFromUrl(activeHolder()?.url ?: activeWebView()?.url)
+            if (host != null) {
+                matches.add("*://*.$host/*")
+                matches.add("*://$host/*")
+            }
+        }
+        if (matches.isEmpty()) matches.add("*://*/*")
+        val rawRunAt = args.optString("runAt", args.optString("run_at", "")).lowercase(Locale.US)
+        val phase = when (rawRunAt) {
+            "document-start", "start", "document_start" -> RunAtPhase.DOCUMENT_START
+            "document-idle", "idle", "document_idle" -> RunAtPhase.DOCUMENT_IDLE
+            else -> RunAtPhase.DOCUMENT_END
+        }
+        val runAtHeader = when (phase) {
+            RunAtPhase.DOCUMENT_START -> "document-start"
+            RunAtPhase.DOCUMENT_IDLE -> "document-idle"
+            else -> "document-end"
+        }
+        val desc = args.optString("description", "").replace("\n", " ").take(160)
+        val header = buildString {
+            appendLine("// ==UserScript==")
+            appendLine("// @name $name")
+            appendLine("// @description ${desc.ifEmpty { "Created by Cryndal AI" }}")
+            matches.distinct().forEach { appendLine("// @match $it") }
+            appendLine("// @run-at $runAtHeader")
+            appendLine("// @grant GM_getValue")
+            appendLine("// @grant GM_setValue")
+            appendLine("// @grant GM_addStyle")
+            appendLine("// ==/UserScript==")
+        }
+        val fullCode = header + "\n" + code
+        val parsed = ExtensionsEngine.parseUserScript(fullCode, "")
+        val existing = ExtensionsEngine.userScripts.value.firstOrNull { it.name.equals(name, true) }
+        val entry = parsed.copy(
+            id = existing?.id ?: parsed.id,
+            name = name,
+            matches = matches.distinct(),
+            description = desc.ifEmpty { parsed.description },
+            runAt = phase,
+            cssCode = css,
+            code = code.ifEmpty { "// CSS-only userscript" },
+            enabled = true
+        )
+        ExtensionsEngine.addOrUpdateUserScript(appCtx, entry)
+        _activeExtensionsCount.value = ExtensionsEngine.activeCount(appCtx)
+        var runNote = ""
+        val runNow = args.optBoolean("runNow", args.optBoolean("run_now", true))
+        if (runNow && code.isNotEmpty()) {
+            val executed = evalJsAsync(code, 10_000L)
+            runNote = "\nImmediate run result: " + executed.take(1500)
+        } else if (runNow && css.isNotEmpty()) {
+            val quotedCss = JSONObject.quote(css)
+            val executed = evalJsAsync(
+                "var s=document.createElement('style'); s.textContent=$quotedCss; (document.head||document.documentElement).appendChild(s); return 'css injected';",
+                5000L
+            )
+            runNote = "\nImmediate CSS result: " + executed.take(400)
+        }
+        return AiToolResult(
+            true,
+            "Installed userscript \"$name\"",
+            "Saved${if (existing != null) " (updated existing)" else ""}. Matches: ${matches.distinct().joinToString(", ")}. Run-at: $runAtHeader. Enabled: true.$runNote"
+        )
+    }
+
+    private fun toolListScripts(): AiToolResult {
+        val scripts = ExtensionsEngine.userScripts.value
+        val detail = if (scripts.isEmpty()) "(no userscripts installed)" else scripts.joinToString("\n") { sc ->
+            "- ${sc.name} [${if (sc.enabled) "enabled" else "disabled"}] matches=${sc.matches.joinToString(",")} runAt=${sc.runAt} id=${sc.id}"
+        }
+        return AiToolResult(true, "${scripts.size} userscript(s)", detail.take(6000))
+    }
+
+    private fun toolNavigate(args: JSONObject): AiToolResult {
+        val url = args.optString("url", args.optString("query", "")).trim()
+        if (url.isEmpty()) return AiToolResult(false, "navigate: missing url", "Provide {\"url\":\"https://...\"}")
+        go(url)
+        return AiToolResult(true, "Navigating to ${url.take(80)}", "Navigation started in the active tab: $url")
+    }
+
+    private fun toolOpenTab(args: JSONObject): AiToolResult {
+        val url = args.optString("url", "").trim()
+        if (url.isEmpty()) return AiToolResult(false, "open_tab: missing url", "Provide {\"url\":\"https://...\"}")
+        val incognito = args.optBoolean("incognito", false)
+        openTab(url, incognito)
+        return AiToolResult(true, "Opened new tab: ${url.take(70)}", "Opened in a new ${if (incognito) "incognito " else ""}tab: $url")
+    }
+
+    private fun toolListTabs(): AiToolResult {
+        val detail = holders.mapIndexed { idx, h ->
+            "${idx + 1}. ${if (h.id == _activeTabId.value) "[active] " else ""}${h.title.ifBlank { prettyUrl(h.url) }} | ${h.url}"
+        }.joinToString("\n")
+        return AiToolResult(true, "${holders.size} open tab(s)", detail.take(6000))
+    }
+
+    private suspend fun toolSniffMedia(): AiToolResult {
+        val wv = activeWebView() ?: return AiToolResult(false, "No active page", "Open a webpage first.")
+        val urls = LinkedHashSet<String>()
+        sniffedList(wv).forEach { if (it.startsWith("http")) urls.add(it) }
+        val domRes = evalJsAsync(
+            """var out=[];
+try{
+  document.querySelectorAll('video,audio,source').forEach(function(v){
+    var s = v.currentSrc || v.src || (v.getAttribute && (v.getAttribute('data-src') || v.getAttribute('data-hls') || v.getAttribute('data-mp4'))) || '';
+    if (s && /^https?:/i.test(s)) out.push(String(s).slice(0, 600));
+  });
+}catch(e){}
+try{
+  performance.getEntriesByType('resource').forEach(function(e){
+    var n = e && e.name;
+    if (n && /^https?:/i.test(n) && /\.(m3u8|mpd|mp4|m4v|webm|mkv|mp3|m4a|aac)(\?|$)/i.test(n)) out.push(String(n).slice(0, 600));
+  });
+}catch(e){}
+return out.slice(0, 60);""",
+            6000L
+        )
+        if (!domRes.startsWith("ERROR:")) {
+            Regex("""https?://[^\s"'<>\\]+""").findAll(domRes).forEach { m ->
+                if (urls.size < 60) urls.add(m.value)
+            }
+        }
+        val detail = if (urls.isEmpty()) "(no media URLs detected yet — start playing the video first, then call sniff_media again)" else urls.joinToString("\n")
+        return AiToolResult(true, "${urls.size} media URL(s) detected", detail.take(6000))
+    }
+
+    private suspend fun toolPlayVideo(args: JSONObject): AiToolResult {
+        val wv = activeWebView() ?: return AiToolResult(false, "No active page", "Open a webpage first.")
+        var url = args.optString("url", args.optString("src", "")).trim()
+        if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("blob:"))) {
+            url = sniffedBest(wv).orEmpty()
+        }
+        if (url.isEmpty() || url.startsWith("blob:")) {
+            val domRes = evalJsAsync(
+                "var v = document.querySelector('video'); return v ? (v.currentSrc || v.src || '') : '';",
+                5000L
+            )
+            if (domRes.startsWith("http") && !domRes.startsWith("ERROR:")) url = domRes
+        }
+        if (url.startsWith("blob:")) {
+            url = sniffedBest(wv).orEmpty()
+        }
+        if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return AiToolResult(
+                false,
+                "No playable video found",
+                "No sniffed stream or playable <video> source on this page. Start playback in the page or pass an explicit http(s) URL."
+            )
+        }
+        val title = args.optString("title", "").ifBlank { activeHolder()?.title.orEmpty() }
+        openPlayer(url, title)
+        return AiToolResult(true, "Playing in popup player", url)
+    }
+
+    private suspend fun toolScroll(args: JSONObject): AiToolResult {
+        val to = args.optString("to", args.optString("direction", "down")).lowercase(Locale.US)
+        val amount = args.optInt("amount", 600).coerceIn(50, 20_000)
+        val js = when (to) {
+            "top" -> "window.scrollTo({ top: 0, behavior: 'smooth' }); return 'scrolled to top';"
+            "bottom" -> "window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }); return 'scrolled to bottom; y=' + Math.round(window.scrollY);"
+            "up" -> "window.scrollBy({ top: -$amount, behavior: 'smooth' }); return 'scrolled up $amount px; y=' + Math.round(window.scrollY);"
+            else -> "window.scrollBy({ top: $amount, behavior: 'smooth' }); return 'scrolled down $amount px; y=' + Math.round(window.scrollY);"
+        }
+        val res = evalJsAsync(js, 5000L)
+        return AiToolResult(!res.startsWith("ERROR:"), "Scroll: $to", res.take(200))
+    }
+
+    private suspend fun toolClick(args: JSONObject): AiToolResult {
+        val selector = args.optString("selector", "").trim()
+        val text = args.optString("text", "").trim()
+        if (selector.isEmpty() && text.isEmpty()) {
+            return AiToolResult(false, "click: missing selector/text", "Provide {\"selector\":\"css\"} or {\"text\":\"button label\"}")
+        }
+        val selJson = JSONObject.quote(selector)
+        val txtJson = JSONObject.quote(text)
+        val js = """
+            var sel = $selJson;
+            var txt = $txtJson;
+            var el = null;
+            if (sel) {
+              try { el = document.querySelector(sel); } catch (e) { return 'ERROR: invalid selector: ' + e.message; }
+            }
+            if (!el && txt) {
+              var low = txt.toLowerCase();
+              var all = document.querySelectorAll('button,a,[role="button"],input[type="submit"],input[type="button"],[onclick],summary,li,div,span');
+              for (var i = 0; i < all.length; i++) {
+                var cand = all[i];
+                var t = (cand.innerText || cand.value || cand.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                if (!t) continue;
+                if (t.toLowerCase() === low || t.toLowerCase().indexOf(low) >= 0) {
+                  var r = cand.getBoundingClientRect();
+                  if (r.width > 0 && r.height > 0) { el = cand; break; }
+                }
+              }
+            }
+            if (!el) return 'ERROR: element not found';
+            try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+            try { el.click(); } catch (e) { try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch (e2) { return 'ERROR: ' + e2.message; } }
+            return 'clicked ' + (el.tagName || '').toLowerCase() + (el.id ? '#' + el.id : '') + (el.innerText ? ' "' + (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40) + '"' : '');
+        """.trimIndent()
+        val res = evalJsAsync(js, 6000L)
+        return AiToolResult(!res.startsWith("ERROR:"), res.take(80), res.take(500))
+    }
+
+    private suspend fun toolFill(args: JSONObject): AiToolResult {
+        val selector = args.optString("selector", "").trim()
+        val value = args.optString("value", args.optString("text", ""))
+        val submit = args.optBoolean("submit", false)
+        if (selector.isEmpty()) return AiToolResult(false, "fill: missing selector", "Provide {\"selector\":\"css\",\"value\":\"text\"}")
+        val selJson = JSONObject.quote(selector)
+        val valJson = JSONObject.quote(value)
+        val js = """
+            var sel = $selJson;
+            var val = $valJson;
+            var submit = ${if (submit) "true" else "false"};
+            var el = null;
+            try { el = document.querySelector(sel); } catch (e) { return 'ERROR: invalid selector: ' + e.message; }
+            if (!el) return 'ERROR: element not found';
+            try { el.focus(); } catch (e) {}
+            if ((el.tagName || '').toUpperCase() === 'SELECT') {
+              el.value = val;
+            } else if (el.isContentEditable) {
+              el.textContent = val;
+            } else {
+              var proto = (el.tagName || '').toUpperCase() === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+            }
+            try {
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            } catch (e) {}
+            if (submit) {
+              var form = el.form || (el.closest ? el.closest('form') : null);
+              if (form) {
+                try { if (form.requestSubmit) form.requestSubmit(); else form.submit(); return 'filled and submitted form'; } catch (e) { return 'ERROR: ' + e.message; }
+              }
+              try {
+                el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                return 'filled and pressed Enter';
+              } catch (e) {}
+            }
+            return 'filled ' + (el.tagName || '').toLowerCase() + (el.name ? '[name=' + el.name + ']' : '');
+        """.trimIndent()
+        val res = evalJsAsync(js, 6000L)
+        return AiToolResult(!res.startsWith("ERROR:"), res.take(80), res.take(400))
+    }
+
+    private fun toolDownload(args: JSONObject): AiToolResult {
+        val url = args.optString("url", args.optString("src", "")).trim()
+        if (url.isEmpty()) return AiToolResult(false, "download: missing url", "Provide {\"url\":\"https://...\"}")
+        if (!url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("content://") && !url.startsWith("file://")) {
+            return AiToolResult(false, "download: invalid url", "Only http(s), content:// or file:// URLs are supported.")
+        }
+        val mime = mediaMime(url, MediaFinder.classifyUrl(url))
+        askDownload(url, null, null, mime, 0L)
+        return AiToolResult(true, "Download started: ${prettyUrl(url).take(60)}", "Download requested for $url ($mime)")
+    }
+
     fun sendAiPrompt(prompt: String) {
         val rawPrompt = prompt.trim()
         val attachments = _aiAttachments.value
@@ -3927,17 +4527,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val extractAndRun: (String) -> Unit = { pageText ->
             viewModelScope.launch {
                 try {
-                    val reply = aiRepository.askPageAssistant(
-                        config = cfg,
+                    val (reply, steps) = runAiAgent(
+                        cfg = cfg,
                         title = title,
                         url = url,
                         pageText = pageText,
-                        history = priorHistory,
-                        prompt = q,
+                        priorHistory = priorHistory,
+                        userPrompt = q,
                         attachments = attachments,
-                        includePageContext = includePage,
-                        onStreamChunk = { partial ->
-                            _aiStreamingText.value = partial
+                        includePage = includePage,
+                        onProgress = { status ->
+                            _aiStreamingText.value = status
                         }
                     )
                     updateActiveAiChatMessages {
@@ -3945,7 +4545,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             isUser = false,
                             text = reply.text,
                             modelLabel = reply.modelLabel,
-                            thinkingText = reply.thinkingText
+                            thinkingText = reply.thinkingText,
+                            actions = steps
                         )
                     }
                 } catch (e: TimeoutCancellationException) {
@@ -4092,6 +4693,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 if (s.isNotBlank()) atts.add(s)
                             }
                         }
+                        val actArr = m.optJSONArray("actions")
+                        val acts = mutableListOf<AiActionStep>()
+                        if (actArr != null) {
+                            for (k in 0 until actArr.length()) {
+                                val ao = actArr.optJSONObject(k) ?: continue
+                                acts.add(
+                                    AiActionStep(
+                                        tool = ao.optString("tool", ""),
+                                        summary = ao.optString("summary", ""),
+                                        ok = ao.optBoolean("ok", true),
+                                        detail = ao.optString("detail", "")
+                                    )
+                                )
+                            }
+                        }
                         msgs.add(
                             AiMessage(
                                 id = m.optString("id").ifBlank { UUID.randomUUID().toString() },
@@ -4100,7 +4716,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                                 modelLabel = m.optString("modelLabel", ""),
                                 thinkingText = m.optString("thinkingText", ""),
                                 attachmentNames = atts,
-                                isError = m.optBoolean("isError", false)
+                                isError = m.optBoolean("isError", false),
+                                actions = acts
                             )
                         )
                     }
@@ -4127,6 +4744,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 session.messages.takeLast(80).forEach { msg ->
                     val attArr = JSONArray()
                     msg.attachmentNames.forEach { attArr.put(it) }
+                    val actArr = JSONArray()
+                    msg.actions.forEach { a ->
+                        actArr.put(
+                            JSONObject()
+                                .put("tool", a.tool)
+                                .put("summary", a.summary)
+                                .put("ok", a.ok)
+                                .put("detail", a.detail)
+                        )
+                    }
                     msgArr.put(
                         JSONObject()
                             .put("id", msg.id)
@@ -4136,6 +4763,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             .put("thinkingText", msg.thinkingText)
                             .put("attachments", attArr)
                             .put("isError", msg.isError)
+                            .put("actions", actArr)
                     )
                 }
                 arr.put(
@@ -4164,98 +4792,425 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _orientationDialog.value = false
     }
 
+    private fun adRuleHost(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val h = raw.lowercase(Locale.US).trim().trimEnd('.')
+        val clean = h.removePrefix("www.")
+        return clean.takeIf { it.isNotEmpty() }
+    }
+
+    private fun adRuleHostFromUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        return try {
+            adRuleHost(Uri.parse(url).host)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadAdRulesForHost(hostRaw: String): List<String> {
+        val h = adRuleHost(hostRaw) ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        val keys = ArrayList<String>()
+        keys.add("ad_rules_$h")
+        try {
+            for (key in prefs.all.keys) {
+                if (!key.startsWith("ad_rules_")) continue
+                val kHost = adRuleHost(key.removePrefix("ad_rules_")) ?: continue
+                if (kHost == h || h.endsWith(".$kHost") || kHost.endsWith(".$h")) {
+                    if (!keys.contains(key)) keys.add(key)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        for (key in keys) {
+            val arr = try { JSONArray(prefs.getString(key, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+            for (i in 0 until arr.length()) {
+                val sel = arr.optString(i, "").trim()
+                if (sel.isNotEmpty()) out.add(sel)
+            }
+        }
+        return out.toList()
+    }
+
+    private fun saveAdRulesForHost(hostRaw: String, selectors: List<String>) {
+        val h = adRuleHost(hostRaw) ?: return
+        prefs.edit().putString("ad_rules_$h", JSONArray(selectors.distinct()).toString()).apply()
+    }
+
+    private fun boostAdSelector(sel: String): String {
+        val clean = sel.trim()
+        if (clean.isEmpty()) return ""
+        val idx = clean.indexOf("::")
+        return if (idx > 0) {
+            clean.substring(0, idx) + ":not(#__cryndal_keepalive)" + clean.substring(idx)
+        } else {
+            "$clean:not(#__cryndal_keepalive)"
+        }
+    }
+
+    private fun adCssInjectionJs(selectors: List<String>): String {
+        val parts = selectors.flatMap { it.split(",") }
+            .map { boostAdSelector(it) }
+            .filter { it.isNotEmpty() }
+        val css = if (parts.isEmpty()) "" else parts.joinToString(",\n") +
+            "{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;}"
+        val quoted = JSONObject.quote(css)
+        return """(function(){
+          var css = $quoted;
+          function apply(doc){
+            if (!doc) return;
+            try {
+              var root = doc.head || doc.documentElement;
+              if (!root) return;
+              var st = doc.getElementById('__cryndal_ad_rules');
+              if (!st) {
+                st = doc.createElement('style');
+                st.id = '__cryndal_ad_rules';
+                root.appendChild(st);
+              }
+              st.textContent = css;
+            } catch(e){}
+          }
+          apply(document);
+          try {
+            var fs = document.querySelectorAll('iframe');
+            for (var i = 0; i < fs.length && i < 10; i++) {
+              try { if (fs[i].contentDocument) apply(fs[i].contentDocument); } catch(e){}
+            }
+          } catch(e){}
+        })();"""
+    }
+
+    private fun applyAdRulesToActivePage() {
+        val wv = activeWebView() ?: return
+        val url = activeHolder()?.url ?: wv.url.orEmpty()
+        injectCustomAdRules(wv, url)
+    }
+
+    private val adPickJs: String = """
+        (function(){
+          try { if (window.__bbAdPick && window.__bbAdPick.destroy) window.__bbAdPick.destroy(); } catch(e){}
+          var boxEl = null, chipEl = null, pickedEl = null, lastPickAt = 0;
+          function ensureOverlay() {
+            var root = document.documentElement || document.body;
+            if (!root) return;
+            if (!boxEl) {
+              boxEl = document.createElement('div');
+              boxEl.id = '__cryndal_ad_pick_box';
+              boxEl.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483646;border:3px solid #e11d48;background:rgba(225,29,72,0.14);box-sizing:border-box;border-radius:4px;display:none;';
+              root.appendChild(boxEl);
+            }
+            if (!chipEl) {
+              chipEl = document.createElement('div');
+              chipEl.id = '__cryndal_ad_pick_chip';
+              chipEl.style.cssText = 'position:fixed;left:8px;top:8px;pointer-events:none;z-index:2147483647;background:#e11d48;color:#fff;font:600 11px/1.35 system-ui,-apple-system,sans-serif;padding:4px 9px;border-radius:999px;max-width:80vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none;box-shadow:0 4px 12px rgba(0,0,0,0.35);';
+              root.appendChild(chipEl);
+            }
+          }
+          function drawBox() {
+            if (!pickedEl || !boxEl) return;
+            try {
+              var r = pickedEl.getBoundingClientRect();
+              boxEl.style.display = 'block';
+              var left = Math.max(0, r.left);
+              var top = Math.max(0, r.top);
+              var right = Math.min(window.innerWidth || r.right, r.right);
+              var bottom = Math.min(window.innerHeight || r.bottom, r.bottom);
+              boxEl.style.left = left + 'px';
+              boxEl.style.top = top + 'px';
+              boxEl.style.width = Math.max(2, right - left) + 'px';
+              boxEl.style.height = Math.max(2, bottom - top) + 'px';
+            } catch(e){}
+          }
+          function hideOverlays() {
+            try { if (boxEl) boxEl.style.display = 'none'; if (chipEl) chipEl.style.display = 'none'; } catch(e){}
+          }
+          function stableClasses(el) {
+            var out = [];
+            try {
+              var raw = (el.className && typeof el.className === 'string') ? el.className : '';
+              var parts = raw.trim().split(/\s+/);
+              for (var i = 0; i < parts.length && out.length < 3; i++) {
+                var c = parts[i];
+                if (!c || c.length > 28) continue;
+                if (!/^[A-Za-z_][\w-]*$/.test(c)) continue;
+                if (/(^|[-_])[0-9]{4,}($|[-_])/.test(c)) continue;
+                if (/^(active|open|show|hidden|hover|focus|selected|loaded|playing|visible|in|out|expanded|collapsed)$/i.test(c)) continue;
+                if (out.indexOf(c) < 0) out.push(c);
+              }
+            } catch(e){}
+            return out;
+          }
+          function partFor(el) {
+            var tag = (el.tagName || 'div').toLowerCase();
+            var id = el.getAttribute && el.getAttribute('id');
+            if (id && /^[A-Za-z_][\w-]*$/.test(id)) {
+              var byId = '#' + id;
+              try { if (document.querySelectorAll(byId).length === 1) return byId; } catch(e){}
+            }
+            var cls = stableClasses(el);
+            return tag + (cls.length ? '.' + cls.join('.') : '');
+          }
+          function withNth(el, part) {
+            try {
+              var p = el.parentElement;
+              if (!p) return part;
+              var sibs = p.children || [];
+              var same = 0, idx = 0;
+              var tag = (el.tagName || '').toLowerCase();
+              for (var i = 0; i < sibs.length; i++) {
+                if ((sibs[i].tagName || '').toLowerCase() === tag) {
+                  same++;
+                  if (sibs[i] === el) idx = same;
+                }
+              }
+              if (same > 1) return part + ':nth-of-type(' + idx + ')';
+            } catch(e){}
+            return part;
+          }
+          function isUnique(sel, el) {
+            try { var l = document.querySelectorAll(sel); return l.length === 1 && l[0] === el; } catch(e) { return false; }
+          }
+          function uniqueSelector(el) {
+            if (!el || el.nodeType !== 1) return '';
+            var id = el.getAttribute && el.getAttribute('id');
+            if (id && /^[A-Za-z_][\w-]*$/.test(id)) {
+              var s = '#' + id;
+              if (isUnique(s, el)) return s;
+            }
+            var cls = stableClasses(el);
+            var tag = (el.tagName || 'div').toLowerCase();
+            if (cls.length) {
+              var cs = tag + '.' + cls.join('.');
+              if (isUnique(cs, el)) return cs;
+              var cs2 = '.' + cls.join('.');
+              if (isUnique(cs2, el)) return cs2;
+            }
+            var parts = [];
+            var cur = el;
+            var depth = 0;
+            while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 7) {
+              var p = partFor(cur);
+              if (cur !== el || !isUnique(p, cur)) p = withNth(cur, p);
+              parts.unshift(p);
+              var candidate = parts.join(' > ');
+              if (isUnique(candidate, el)) return candidate;
+              cur = cur.parentElement;
+              depth++;
+            }
+            return parts.join(' > ');
+          }
+          function parentBlockSelector(el) {
+            try {
+              if (!el || !el.parentElement) return '';
+              var p = el.parentElement;
+              if (p === document.body || p === document.documentElement) return '';
+              return uniqueSelector(p);
+            } catch(e) { return ''; }
+          }
+          function describe(el) {
+            try {
+              var tag = (el.tagName || 'div').toLowerCase();
+              var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+              var txt = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title'))) || (el.innerText || el.textContent || '');
+              txt = String(txt).replace(/\s+/g, ' ').trim().slice(0, 60);
+              var s = tag + ' · ' + Math.round(r.width) + '×' + Math.round(r.height);
+              if (txt) s += ' · ' + txt;
+              return s;
+            } catch(e) { return 'element'; }
+          }
+          function pick(target, x, y) {
+            if (window.__bbAdPickDone) return;
+            var now = Date.now();
+            if (now - lastPickAt < 350) return;
+            lastPickAt = now;
+            var el = target;
+            try {
+              if ((!el || el === document.body || el === document.documentElement) && typeof x === 'number') {
+                el = document.elementFromPoint(x, y);
+              }
+            } catch(e){}
+            if (!el || el === document.body || el === document.documentElement) return;
+            if (el.closest && el.closest('#__cryndal_ad_pick_box,#__cryndal_ad_pick_chip')) return;
+            pickedEl = el;
+            ensureOverlay();
+            drawBox();
+            var label = describe(el);
+            try {
+              if (chipEl) {
+                chipEl.textContent = 'Selected: ' + label;
+                chipEl.style.display = 'block';
+              }
+            } catch(e){}
+            var sel = uniqueSelector(el);
+            var parentSel = parentBlockSelector(el);
+            if (sel && window.BBAdMark) {
+              window.__bbAdPickDone = true;
+              try { window.BBAdMark.onPicked(sel, label, parentSel); } catch(e){}
+            }
+          }
+          function block(e) {
+            try { e.preventDefault(); } catch(err){}
+            try { e.stopPropagation(); } catch(err){}
+            try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch(err){}
+            if (e.type === 'touchmove') return false;
+            var x = null, y = null;
+            if (e.touches && e.touches.length) { x = e.touches[0].clientX; y = e.touches[0].clientY; }
+            else if (e.changedTouches && e.changedTouches.length) { x = e.changedTouches[0].clientX; y = e.changedTouches[0].clientY; }
+            else if (typeof e.clientX === 'number') { x = e.clientX; y = e.clientY; }
+            var target = e.target || null;
+            if (x !== null) {
+              try { target = document.elementFromPoint(x, y) || target; } catch(err){}
+            }
+            setTimeout(function(){ pick(target, x, y); }, 0);
+            return false;
+          }
+          var opts = { capture: true, passive: false };
+          window.addEventListener('pointerdown', block, opts);
+          window.addEventListener('pointerup', block, opts);
+          window.addEventListener('touchstart', block, opts);
+          window.addEventListener('touchend', block, opts);
+          window.addEventListener('mousedown', block, opts);
+          window.addEventListener('mouseup', block, opts);
+          window.addEventListener('click', block, opts);
+          window.addEventListener('touchmove', block, opts);
+          window.addEventListener('scroll', drawBox, true);
+          window.addEventListener('resize', drawBox, true);
+          window.__bbAdPick = {
+            destroy: function() {
+              try {
+                window.removeEventListener('pointerdown', block, opts);
+                window.removeEventListener('pointerup', block, opts);
+                window.removeEventListener('touchstart', block, opts);
+                window.removeEventListener('touchend', block, opts);
+                window.removeEventListener('mousedown', block, opts);
+                window.removeEventListener('mouseup', block, opts);
+                window.removeEventListener('click', block, opts);
+                window.removeEventListener('touchmove', block, opts);
+                window.removeEventListener('scroll', drawBox, true);
+                window.removeEventListener('resize', drawBox, true);
+              } catch(e){}
+              hideOverlays();
+              try { if (boxEl && boxEl.parentNode) boxEl.parentNode.removeChild(boxEl); } catch(e){}
+              try { if (chipEl && chipEl.parentNode) chipEl.parentNode.removeChild(chipEl); } catch(e){}
+              boxEl = null; chipEl = null; pickedEl = null;
+            },
+            repick: function() {
+              window.__bbAdPickDone = false;
+              pickedEl = null;
+              lastPickAt = 0;
+              hideOverlays();
+            }
+          };
+        })();
+    """.trimIndent()
+
     fun startMarkAsAd() {
         val wv = activeWebView()
-        val u = activeHolder()?.url
+        val u = activeHolder()?.url ?: wv?.url
         if (wv == null || !isRealPage(u)) {
             _toastEvents.tryEmit(Lang.t("আগে কোনো পেজ খুলুন"))
             return
         }
         _markAdActive.value = true
         _pendingAdRule.value = null
-        val js = """
-            (function(){
-              if (window.__bbAdClick) document.removeEventListener('click', window.__bbAdClick, true);
-              window.__bbAdClick = function(e) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-                var el = e.target;
-                if (!el || el === document.body || el === document.documentElement) return;
-                var prevOutline = el.style.outline;
-                el.style.outline = '2px dashed #e11d48';
-                setTimeout(function(){ if (el) el.style.outline = prevOutline; }, 1200);
-                var sel = '';
-                if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) {
-                  sel = '#' + el.id;
-                } else {
-                  var tag = (el.tagName || 'div').toLowerCase();
-                  var cls = '';
-                  if (el.className && typeof el.className === 'string') {
-                    var parts = el.className.trim().split(/\s+/).filter(function(c){ return /^[A-Za-z_][\w-]*$/.test(c); }).slice(0, 2);
-                    if (parts.length) cls = '.' + parts.join('.');
-                  }
-                  sel = tag + cls;
-                  if (sel === tag && el.parentElement) {
-                    var pt = (el.parentElement.tagName || 'div').toLowerCase();
-                    sel = pt + ' > ' + tag;
-                  }
-                }
-                if (window.BBAdMark) window.BBAdMark.onPicked(sel);
-              };
-              document.addEventListener('click', window.__bbAdClick, true);
-            })();
-        """.trimIndent()
-        wv.evaluateJavascript(js, null)
+        _lastBlockedAdRule.value = null
+        wv.evaluateJavascript(adPickJs, null)
+    }
+
+    fun pickAdAgain() {
+        val wv = activeWebView() ?: return
+        _pendingAdRule.value = null
+        wv.evaluateJavascript(
+            "if(window.__bbAdPick){window.__bbAdPick.repick();}else{window.__bbAdPickDone=false;}",
+            null
+        )
     }
 
     fun stopMarkAsAd() {
         _markAdActive.value = false
         _pendingAdRule.value = null
         activeWebView()?.evaluateJavascript(
-            "if(window.__bbAdClick){document.removeEventListener('click',window.__bbAdClick,true);window.__bbAdClick=null;}",
+            "(function(){try{if(window.__bbAdPick){window.__bbAdPick.destroy();}window.__bbAdPick=null;window.__bbAdPickDone=false;}catch(e){}})();",
             null
         )
     }
 
-    fun confirmPendingAdRule() {
+    fun confirmPendingAdRule(useParent: Boolean = false) {
         val rule = _pendingAdRule.value ?: return
-        val key = "ad_rules_${rule.host}"
-        val arr = try { JSONArray(prefs.getString(key, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
-        var exists = false
-        for (i in 0 until arr.length()) {
-            if (arr.optString(i) == rule.selector) {
-                exists = true
-                break
-            }
-        }
-        if (!exists) arr.put(rule.selector)
-        prefs.edit().putString(key, arr.toString()).apply()
-        activeWebView()?.let { wv ->
-            val escaped = JSONObject.quote(rule.selector)
-            wv.evaluateJavascript(
-                "(function(){var s=document.createElement('style');s.textContent=$escaped+'{display:none!important}';document.head.appendChild(s);})();",
-                null
-            )
-        }
+        val sel = (if (useParent && rule.parentSelector.isNotBlank()) rule.parentSelector else rule.selector).trim()
+        if (sel.isEmpty()) return
+        val host = adRuleHost(rule.host) ?: rule.host
+        val rules = loadAdRulesForHost(host).toMutableList()
+        if (!rules.contains(sel)) rules.add(sel)
+        saveAdRulesForHost(host, rules)
+        _lastBlockedAdRule.value = AdRuleCandidate(host, sel, rule.label, rule.parentSelector)
         stopMarkAsAd()
-        _toastEvents.tryEmit(Lang.t("বিজ্ঞাপন নিয়ম সেভ হয়েছে"))
+        applyAdRulesToActivePage()
+        _toastEvents.tryEmit(Lang.t("Ad hidden on this site"))
+    }
+
+    fun undoLastBlockedAdRule() {
+        val last = _lastBlockedAdRule.value ?: return
+        val host = adRuleHost(last.host) ?: return
+        val rules = loadAdRulesForHost(host).filterNot { it == last.selector }
+        saveAdRulesForHost(host, rules)
+        _lastBlockedAdRule.value = null
+        applyAdRulesToActivePage()
+        _toastEvents.tryEmit(Lang.t("Ad rule removed"))
+    }
+
+    fun dismissAdRuleUndo() {
+        _lastBlockedAdRule.value = null
+    }
+
+    fun blockSelectorOnCurrentPage(rawSelector: String): String {
+        val sel = rawSelector.trim()
+        if (sel.isEmpty()) return "ERROR: selector is empty"
+        val wv = activeWebView() ?: return "ERROR: no active page"
+        val url = activeHolder()?.url ?: wv.url.orEmpty()
+        val host = adRuleHostFromUrl(url) ?: return "ERROR: current page has no host"
+        val rules = loadAdRulesForHost(host).toMutableList()
+        if (!rules.contains(sel)) rules.add(sel)
+        saveAdRulesForHost(host, rules)
+        injectCustomAdRules(wv, url)
+        _lastBlockedAdRule.value = AdRuleCandidate(host, sel)
+        return "Blocked '$sel' on $host. Total rules for this site: ${rules.size}."
+    }
+
+    fun listAdRulesForCurrentPage(): List<String> {
+        val url = activeHolder()?.url ?: activeWebView()?.url.orEmpty()
+        val host = adRuleHostFromUrl(url) ?: return emptyList()
+        return loadAdRulesForHost(host)
+    }
+
+    fun clearAdRulesForCurrentPage(): String {
+        val wv = activeWebView() ?: return "ERROR: no active page"
+        val url = activeHolder()?.url ?: wv.url.orEmpty()
+        val host = adRuleHostFromUrl(url) ?: return "ERROR: current page has no host"
+        val existing = loadAdRulesForHost(host)
+        saveAdRulesForHost(host, emptyList())
+        try {
+            for (key in prefs.all.keys.toList()) {
+                if (!key.startsWith("ad_rules_")) continue
+                val kHost = adRuleHost(key.removePrefix("ad_rules_")) ?: continue
+                if (kHost == host || host.endsWith(".$kHost") || kHost.endsWith(".$host")) {
+                    prefs.edit().remove(key).apply()
+                }
+            }
+        } catch (_: Exception) {
+        }
+        injectCustomAdRules(wv, url)
+        _lastBlockedAdRule.value = null
+        return "Removed ${existing.size} ad rule(s) for $host."
     }
 
     private fun injectCustomAdRules(view: WebView, url: String) {
-        val host = try { Uri.parse(url).host?.lowercase(Locale.US) } catch (_: Exception) { null } ?: return
-        val raw = prefs.getString("ad_rules_$host", null) ?: return
+        val host = adRuleHostFromUrl(url) ?: adRuleHostFromUrl(view.url) ?: return
+        val selectors = loadAdRulesForHost(host)
         try {
-            val arr = JSONArray(raw)
-            if (arr.length() == 0) return
-            val selectors = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
-            if (selectors.isEmpty()) return
-            val css = selectors.joinToString(",") + "{display:none!important}"
-            val quoted = JSONObject.quote(css)
-            view.evaluateJavascript(
-                "(function(){var s=document.createElement('style');s.textContent=$quoted;document.head.appendChild(s);})();",
-                null
-            )
+            view.evaluateJavascript(adCssInjectionJs(selectors), null)
         } catch (_: Exception) {
         }
     }
@@ -4542,21 +5497,43 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (url == lastPlayerOpenUrl && now - lastPlayerOpenAt < 1200L) return
         lastPlayerOpenUrl = url
         lastPlayerOpenAt = now
-        val ck = if (remote) {
-            try { CookieManager.getInstance().getCookie(url).orEmpty() } catch (_: Exception) { "" }
-        } else ""
         val ref = if (remote) (activeHolder()?.url ?: url) else ""
+        val ck = if (remote) cookiesForPlayer(url, ref) else ""
         val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
-        _playerEvents.tryEmit(
-            PlayerLaunchRequest(
-                url = url,
-                title = name,
-                cookie = ck,
-                referer = ref,
-                agent = customAgent ?: uaMobile,
-                audioUrl = audioUrl
-            )
+        _popupPlayer.value = PlayerLaunchRequest(
+            url = url,
+            title = name,
+            cookie = ck,
+            referer = ref,
+            agent = customAgent ?: uaMobile,
+            audioUrl = audioUrl
         )
+    }
+
+    private fun cookiesForPlayer(mediaUrl: String, referer: String): String {
+        return try {
+            val cm = CookieManager.getInstance()
+            val primary = cm.getCookie(mediaUrl).orEmpty()
+            if (primary.isNotBlank()) {
+                primary
+            } else if (referer.startsWith("http://") || referer.startsWith("https://")) {
+                cm.getCookie(referer).orEmpty()
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun closePopupPlayer() {
+        _popupPlayer.value = null
+    }
+
+    fun expandPopupPlayer(positionMs: Long) {
+        val req = _popupPlayer.value ?: return
+        _popupPlayer.value = null
+        _playerEvents.tryEmit(req.copy(startPositionMs = positionMs.coerceAtLeast(0L)))
     }
 
     private fun launchFullscreenInPlayer(
@@ -5344,13 +6321,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         fun open(url: String?, title: String?): Boolean {
             if (!prefs.getBoolean("video_player", true)) return false
             if (url == null) return false
-            var u = url
+            var u = url.trim()
             if (u.startsWith("blob:") || u.startsWith("mediasource:")) {
-                u = sniffedBest(page) ?: sniffedBest(activeWebView()) ?: return false
+                val fallback = u.substringAfter(':').trim()
+                    .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                u = sniffedBest(page) ?: sniffedBest(activeWebView()) ?: fallback ?: return false
             }
             if (!u.startsWith("https://") && !u.startsWith("http://")) return false
             val target = u
-            val name = title.orEmpty()
+            val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
             viewModelScope.launch(Dispatchers.Main) {
                 openPlayer(target, name)
             }
@@ -5360,13 +6339,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private inner class AdMarkBridge(private val page: WebView) {
         @JavascriptInterface
-        fun onPicked(selector: String?) {
+        fun onPicked(selector: String?, label: String?, parentSelector: String?) {
             val sel = selector?.trim().orEmpty()
             if (sel.isEmpty()) return
             viewModelScope.launch(Dispatchers.Main) {
-                val host = try { Uri.parse(page.url).host?.lowercase(Locale.US) } catch (_: Exception) { null }
-                    ?: return@launch
-                _pendingAdRule.value = AdRuleCandidate(host, sel)
+                val host = adRuleHostFromUrl(page.url) ?: return@launch
+                if (!_markAdActive.value) return@launch
+                _pendingAdRule.value = AdRuleCandidate(
+                    host = host,
+                    selector = sel,
+                    label = label?.trim().orEmpty(),
+                    parentSelector = parentSelector?.trim().orEmpty()
+                )
+            }
+        }
+    }
+
+    private inner class AiBridge {
+        @JavascriptInterface
+        fun onResult(id: String?, ok: String?, payload: String?) {
+            val key = id ?: return
+            val waiter = aiJsWaiters.remove(key) ?: return
+            val okBool = ok == "1"
+            val result = if (okBool) payload.orEmpty() else (payload.orEmpty().ifBlank { "ERROR" })
+            try {
+                waiter.resume(result)
+            } catch (_: Exception) {
             }
         }
     }

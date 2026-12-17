@@ -3156,6 +3156,7 @@ fun AiAssistantSheet(
                 }
                 items(messages, key = { it.id }) { msg ->
                     var showThinking by remember(msg.id) { mutableStateOf(false) }
+                    var expandedAction by remember(msg.id) { mutableStateOf(-1) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start
@@ -3249,6 +3250,81 @@ fun AiAssistantSheet(
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = cs.onSurfaceVariant
                                                 )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!msg.isUser && msg.actions.isNotEmpty()) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_psychology),
+                                                contentDescription = null,
+                                                tint = cs.primary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Browser actions (${msg.actions.size})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = cs.primary
+                                            )
+                                        }
+                                        msg.actions.forEachIndexed { idx, act ->
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = cs.surface.copy(alpha = 0.65f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        expandedAction = if (expandedAction == idx) -1 else idx
+                                                    }
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (act.ok) "✓" else "✗",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (act.ok) cs.primary else cs.error
+                                                        )
+                                                        Text(
+                                                            text = act.tool,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = cs.onSurface
+                                                        )
+                                                        Text(
+                                                            text = act.summary,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = cs.onSurfaceVariant,
+                                                            maxLines = if (expandedAction == idx) 4 else 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                    }
+                                                    if (expandedAction == idx && act.detail.isNotBlank()) {
+                                                        Spacer(Modifier.height(3.dp))
+                                                        Text(
+                                                            text = act.detail,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                                            color = cs.onSurfaceVariant,
+                                                            maxLines = 10,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }

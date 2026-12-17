@@ -679,6 +679,13 @@ data class AiAttachment(
     val extractedText: String? = null
 )
 
+data class AiActionStep(
+    val tool: String,
+    val summary: String,
+    val ok: Boolean = true,
+    val detail: String = ""
+)
+
 data class AiMessage(
     val id: String = UUID.randomUUID().toString(),
     val isUser: Boolean,
@@ -686,7 +693,8 @@ data class AiMessage(
     val modelLabel: String = "",
     val thinkingText: String = "",
     val attachmentNames: List<String> = emptyList(),
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val actions: List<AiActionStep> = emptyList()
 )
 
 data class AiChatSession(
@@ -937,7 +945,33 @@ class CryndalAiRepository : AiRepository {
     private val baseSystemPrompt =
         "You are Cryndal AI, a fast, helpful web page & research assistant built into Cryndal Browser. " +
             "Use the provided webpage context and attached files/photos when relevant, keep answers well-structured and accurate, " +
-            "and answer general knowledge or coding questions directly."
+            "and answer general knowledge or coding questions directly.\n\n" +
+            "BROWSER AGENT TOOLS:\n" +
+            "You can operate the browser directly by emitting action blocks in this exact format:\n" +
+            "<action>{\"tool\":\"run_js\",\"args\":{\"code\":\"return document.title\"}}</action>\n" +
+            "You may emit one or more action blocks. After each round the browser executes them and sends you the results as the next user message. " +
+            "Continue calling tools until the user's task is fully done, then give a concise final answer WITHOUT any <action> blocks.\n" +
+            "Available tools:\n" +
+            "- get_page {} : active tab title, url, visible text excerpt, links and media sources.\n" +
+            "- read_page {\"maxChars\":6000} : visible text of the active page.\n" +
+            "- run_js {\"code\":\"...\"} : run JavaScript in the active page. The code is the body of an async function; use `return` to return a JSON-serializable value. Powerful for clicking, filling forms, extracting data and automating the page.\n" +
+            "- create_script {\"name\":\"...\",\"code\":\"...\",\"css\":\"...\",\"matches\":[\"*://example.com/*\"],\"runNow\":true} : create and install a persistent userscript (wraps code with GM helpers), optionally applying CSS and running it immediately on the current page. Use this when the user asks to automate/change a site permanently.\n" +
+            "- list_scripts {} : list installed userscripts.\n" +
+            "- navigate {\"url\":\"https://...\"} : load a URL in the active tab.\n" +
+            "- open_tab {\"url\":\"https://...\"} : open a URL in a new tab.\n" +
+            "- list_tabs {} : list open tabs.\n" +
+            "- sniff_media {} : list network-sniffed video/stream/audio URLs on the active page.\n" +
+            "- play_video {\"url\":\"...\"} : play a video/stream in the in-page popup player (url optional; auto-picks the best detected video).\n" +
+            "- mark_as_ad {} : start the interactive element picker so the user can tap an ad to hide it.\n" +
+            "- block_selector {\"selector\":\"div.ad\",\"parent\":false} : block matching element(s) on the current site using an ad rule.\n" +
+            "- list_ad_rules {} : list blocked CSS selectors for the current site.\n" +
+            "- clear_ad_rules {} : remove all ad rules for the current site.\n" +
+            "- scroll {\"to\":\"top\"|\"bottom\"|\"down\"|\"up\",\"amount\":600} : scroll the page.\n" +
+            "- click {\"selector\":\"css selector\"} : click an element (falls back to text match with click_text).\n" +
+            "- fill {\"selector\":\"css\",\"value\":\"text\",\"submit\":false} : fill an input/textarea/select.\n" +
+            "- download {\"url\":\"https://...\"} : start downloading a file/media URL with the browser downloader.\n" +
+            "Rules: inspect before acting when unsure; never claim an action succeeded without calling the tool. " +
+            "Do not perform destructive or financial actions without explicit user confirmation. Keep action JSON valid and compact."
 
     private fun systemPromptFor(thinkingLevel: AiThinkingLevel): String = when (thinkingLevel) {
         AiThinkingLevel.OFF -> "$baseSystemPrompt Be concise and direct."

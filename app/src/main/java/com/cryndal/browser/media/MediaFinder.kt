@@ -234,6 +234,29 @@ object MediaFinder {
     }
     scanDoc(document, location.href);
     try {
+      var globals = [];
+      try { if (window.hls && window.hls.url) globals.push(window.hls.url); } catch (e) {}
+      try { if (window.__hls && window.__hls.url) globals.push(window.__hls.url); } catch (e) {}
+      try {
+        var pl = window.player;
+        if (pl) {
+          if (typeof pl.source === 'string') globals.push(pl.source);
+          if (pl.config && pl.config.sources) {
+            for (var pi = 0; pi < pl.config.sources.length && pi < 6; pi++) {
+              var ps = pl.config.sources[pi];
+              if (ps && (ps.src || ps.url)) globals.push(ps.src || ps.url);
+            }
+          }
+        }
+      } catch (e) {}
+      for (var gi = 0; gi < globals.length; gi++) {
+        var gu = globals[gi];
+        if (!gu) continue;
+        var gk = kindFromUrl(gu) || 'stream';
+        add(gu, gk, baseName(gu), 0, location.href);
+      }
+    } catch (e) {}
+    try {
       var entries = performance.getEntriesByType('resource');
       var perf = [];
       for (var i = 0; i < entries.length; i++) {

@@ -143,6 +143,7 @@ import com.cryndal.browser.media.Downloader
 import com.cryndal.browser.media.Tube
 import com.cryndal.browser.media.Updater
 import com.cryndal.browser.ui.extensions.PendingUserScriptInstallDialog
+import com.cryndal.browser.ui.player.PopupPlayerOverlay
 import com.cryndal.browser.ui.theme.JetBrainsMonoFamily
 import com.cryndal.browser.ui.theme.toBareHex6
 import java.util.Locale
@@ -230,6 +231,8 @@ fun BrowserScreen(
     val readAloud by viewModel.readAloud.collectAsState()
     val markAdActive by viewModel.markAdActive.collectAsState()
     val pendingAdRule by viewModel.pendingAdRule.collectAsState()
+    val lastBlockedAdRule by viewModel.lastBlockedAdRule.collectAsState()
+    val popupPlayer by viewModel.popupPlayer.collectAsState()
     val aiChatSessions by viewModel.aiChatSessions.collectAsState()
     val activeAiChatId by viewModel.activeAiChatId.collectAsState()
     val aiMessages by viewModel.aiMessages.collectAsState()
@@ -391,6 +394,7 @@ fun BrowserScreen(
                 viewModel.onAddressFocusChanged(false)
             }
             overlay != BrowserOverlay.NONE -> viewModel.setOverlay(BrowserOverlay.NONE)
+            popupPlayer != null -> viewModel.closePopupPlayer()
             viewModel.goBack() -> Unit
             else -> {
                 val now = System.currentTimeMillis()
@@ -1172,6 +1176,7 @@ fun BrowserScreen(
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 14.dp, vertical = 14.dp)
                         .widthIn(max = 560.dp)
+                        .testTag("mark_ad_banner")
                 ) {
                     val rule = pendingAdRule
                     if (rule != null) {
@@ -1186,6 +1191,15 @@ fun BrowserScreen(
                                 style = MaterialTheme.typography.labelLarge,
                                 color = cs.onErrorContainer
                             )
+                            if (rule.label.isNotBlank()) {
+                                Text(
+                                    text = rule.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onErrorContainer,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 text = rule.selector,
                                 fontFamily = JetBrainsMonoFamily,
@@ -1199,11 +1213,26 @@ fun BrowserScreen(
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                TextButton(onClick = viewModel::pickAdAgain) {
+                                    Text("Pick again", color = cs.onErrorContainer)
+                                }
                                 TextButton(onClick = viewModel::stopMarkAsAd) {
                                     Text(Lang.t("বাতিল"), color = cs.onErrorContainer)
                                 }
-                                Spacer(Modifier.width(6.dp))
-                                Button(onClick = viewModel::confirmPendingAdRule) {
+                                if (rule.parentSelector.isNotBlank()) {
+                                    Spacer(Modifier.width(4.dp))
+                                    TextButton(
+                                        onClick = { viewModel.confirmPendingAdRule(useParent = true) },
+                                        modifier = Modifier.testTag("mark_ad_block_parent")
+                                    ) {
+                                        Text("Hide parent block", color = cs.onErrorContainer)
+                                    }
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Button(
+                                    onClick = { viewModel.confirmPendingAdRule(useParent = false) },
+                                    modifier = Modifier.testTag("mark_ad_block_element")
+                                ) {
                                     Text("Block")
                                 }
                             }
@@ -1234,6 +1263,72 @@ fun BrowserScreen(
                         }
                     }
                 }
+            }
+
+            // Undo banner after an ad rule hides an element
+            lastBlockedAdRule?.let { rule ->
+                if (!markAdActive && overlay == BrowserOverlay.NONE && !readAloud.isActive && !autoScroll.isActive) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = cs.inverseSurface,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 14.dp, vertical = 14.dp)
+                            .widthIn(max = 520.dp)
+                            .testTag("ad_rule_undo_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Ad hidden on ${rule.host}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = cs.inverseOnSurface
+                                )
+                                Text(
+                                    text = rule.selector,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.inverseOnSurface.copy(alpha = 0.75f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = viewModel::undoLastBlockedAdRule) {
+                                Text(
+                                    text = "Undo",
+                                    color = cs.inversePrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(onClick = viewModel::dismissAdRuleUndo) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.cd_close),
+                                    tint = cs.inverseOnSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // In-page popup player (top of page, keeps the current page alive)
+            popupPlayer?.let { req ->
+                PopupPlayerOverlay(
+                    request = req,
+                    onClose = viewModel::closePopupPlayer,
+                    onExpand = { pos -> viewModel.expandPopupPlayer(pos) },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp, start = 8.dp, end = 8.dp)
+                )
             }
 
             // Floating Undo Closed Tab Banner (Chrome-style)

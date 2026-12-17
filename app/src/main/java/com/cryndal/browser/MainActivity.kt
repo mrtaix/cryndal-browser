@@ -142,6 +142,7 @@ class MainActivity : ComponentActivity() {
                         putExtra("cookie", req.cookie)
                         putExtra("referer", req.referer)
                         putExtra("agent", req.agent)
+                        putExtra("startMs", req.startPositionMs)
                         if (req.url.startsWith("content://") || req.url.startsWith("file://")) {
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }

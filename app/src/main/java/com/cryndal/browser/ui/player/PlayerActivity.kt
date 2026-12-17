@@ -91,6 +91,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -138,6 +139,7 @@ class PlayerActivity : ComponentActivity() {
     private var cookie: String = ""
     private var referer: String = ""
     private var agent: String = ""
+    private var startMs: Long = 0L
 
     private var exoPlayer: ExoPlayer? = null
     private var videoSurfaceView: TextureView? = null
@@ -170,6 +172,7 @@ class PlayerActivity : ComponentActivity() {
         val materialYou = prefs.getBoolean("materialyou", true)
 
         url = intent.getStringExtra("url").orEmpty()
+        startMs = intent.getLongExtra("startMs", 0L).coerceAtLeast(0L)
         audioUrl = intent.getStringExtra("audioUrl").orEmpty()
         videoTitle = intent.getStringExtra("title").orEmpty()
         cookie = intent.getStringExtra("cookie").orEmpty()
@@ -181,7 +184,7 @@ class PlayerActivity : ComponentActivity() {
         }
 
         immersive()
-        startExo(resumeMs = 0L)
+        startExo(resumeMs = startMs)
 
         setContent {
             CryndalTheme(themeMode = themeMode, materialYou = materialYou) {
@@ -237,11 +240,24 @@ class PlayerActivity : ComponentActivity() {
 
         val headers = HashMap<String, String>()
         if (cookie.isNotEmpty()) headers["Cookie"] = cookie
-        if (referer.isNotEmpty()) headers["Referer"] = referer
+        if (referer.isNotEmpty()) {
+            headers["Referer"] = referer
+            headers["Origin"] = try {
+                val ru = Uri.parse(referer)
+                val scheme = ru.scheme ?: "https"
+                val host = ru.host
+                if (!host.isNullOrEmpty()) "$scheme://$host" else ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        headers.entries.removeAll { it.value.isEmpty() }
 
         val httpFactory = DefaultHttpDataSource.Factory().apply {
             setUserAgent(agent.ifEmpty { "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36" })
             setAllowCrossProtocolRedirects(true)
+            setConnectTimeoutMillis(20_000)
+            setReadTimeoutMillis(30_000)
             if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
         }
         val dsFactory = DefaultDataSource.Factory(this, httpFactory)
@@ -318,13 +334,22 @@ class PlayerActivity : ComponentActivity() {
 
         exoPlayer = player
         videoSurfaceView?.let { player.setVideoTextureView(it) }
+        fun mediaItemFor(link: String): MediaItem {
+            val builder = MediaItem.Builder().setUri(Uri.parse(link))
+            val low = link.lowercase(Locale.US).substringBefore('?')
+            when {
+                low.endsWith(".m3u8") || ".m3u8" in low -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                low.endsWith(".mpd") || ".mpd" in low -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+            }
+            return builder.build()
+        }
         if (audioUrl.isNotEmpty()) {
             val msFactory = DefaultMediaSourceFactory(dsFactory)
-            val vSrc = msFactory.createMediaSource(MediaItem.fromUri(Uri.parse(url)))
-            val aSrc = msFactory.createMediaSource(MediaItem.fromUri(Uri.parse(audioUrl)))
+            val vSrc = msFactory.createMediaSource(mediaItemFor(url))
+            val aSrc = msFactory.createMediaSource(mediaItemFor(audioUrl))
             player.setMediaSource(MergingMediaSource(vSrc, aSrc))
         } else {
-            player.setMediaItem(MediaItem.fromUri(Uri.parse(url)))
+            player.setMediaItem(mediaItemFor(url))
         }
         player.playbackParameters = PlaybackParameters(speed)
         player.volume = if (isMuted) 0f else 1f

@@ -172,7 +172,9 @@ data class SavedOfflinePage(
 
 data class AdRuleCandidate(
     val host: String,
-    val selector: String
+    val selector: String,
+    val label: String = "",
+    val parentSelector: String = ""
 )
 
 data class ReadAloudState(
