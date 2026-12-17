@@ -2000,6 +2000,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun go(rawInput: String) {
         val input = rawInput.trim()
         if (input.isEmpty()) return
+        if (_markAdActive.value) stopMarkAsAd()
         val url = toUrlOrSearch(input)
         val wv = activeWebView() ?: return
         _isUrlFocused.value = false
@@ -2010,6 +2011,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun reloadOrStop() {
+        if (_markAdActive.value) stopMarkAsAd()
         val h = activeHolder() ?: return
         val wv = h.webView ?: return
         if (h.isLoading) {
@@ -2024,6 +2026,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshActivePage() {
+        if (_markAdActive.value) stopMarkAsAd()
         val h = activeHolder() ?: return
         val wv = h.webView ?: return
         if (!h.lastErrorUrl.isNullOrEmpty()) {
@@ -2050,6 +2053,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun goHome() {
+        if (_markAdActive.value) stopMarkAsAd()
         _isUrlFocused.value = false
         _suggestions.value = emptyList()
         showBars()
