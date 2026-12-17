@@ -329,6 +329,17 @@ fun PopupPlayerOverlay(
         }
     }
 
+    LaunchedEffect(player, texture) {
+        val p = player
+        val tv = texture
+        if (p != null && tv != null) {
+            try {
+                p.setVideoTextureView(tv)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     // Pause when the app goes to background; the page and popup both stay warm otherwise.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->

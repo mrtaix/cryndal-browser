@@ -1267,7 +1267,7 @@ fun BrowserScreen(
 
             // Undo banner after an ad rule hides an element
             lastBlockedAdRule?.let { rule ->
-                if (!markAdActive && overlay == BrowserOverlay.NONE && !readAloud.isActive && !autoScroll.isActive) {
+                if (!markAdActive && overlay == BrowserOverlay.NONE && !readAloud.isActive && !autoScroll.isActive && !findVisible && doneBanner == null) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = cs.inverseSurface,

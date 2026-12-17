@@ -3909,7 +3909,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun parseAiActions(text: String): List<AiToolCall> {
         val out = mutableListOf<AiToolCall>()
-        val actionRegex = Regex("""<action>\s*([\s\S]*?)\s*</action>""", RegexOption.IGNORE_CASE)
+        val actionRegex = Regex("""<(?:cryndal_)?action>\s*([\s\S]*?)\s*</(?:cryndal_)?action>""", RegexOption.IGNORE_CASE)
         for (m in actionRegex.findAll(text)) {
             val raw = m.groupValues[1].trim()
                 .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
@@ -3942,7 +3942,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun stripAiActionBlocks(text: String): String {
-        var out = text.replace(Regex("""<action>[\s\S]*?</action>""", RegexOption.IGNORE_CASE), "")
+        var out = text.replace(Regex("""<(?:cryndal_)?action>[\s\S]*?</(?:cryndal_)?action>""", RegexOption.IGNORE_CASE), "")
         out = out.replace(Regex("""```(?:action|cryndal-action|tool)\s*[\s\S]*?```""", RegexOption.IGNORE_CASE), "")
         return out.trim()
     }
@@ -4278,7 +4278,12 @@ $code
         _activeExtensionsCount.value = ExtensionsEngine.activeCount(appCtx)
         var runNote = ""
         val runNow = args.optBoolean("runNow", args.optBoolean("run_now", true))
-        if (runNow && code.isNotEmpty()) {
+        val curWv = activeWebView()
+        val curUrl = activeHolder()?.url ?: curWv?.url.orEmpty()
+        if (runNow && code.isNotEmpty() && code.contains("GM_") && curWv != null && isRealPage(curUrl)) {
+            ExtensionsEngine.injectForPhase(appCtx, curWv, curUrl, phase)
+            runNote = "\nImmediate run: injected via userscript engine with GM helpers on the current page."
+        } else if (runNow && code.isNotEmpty()) {
             val executed = evalJsAsync(code, 10_000L)
             runNote = "\nImmediate run result: " + executed.take(1500)
         } else if (runNow && css.isNotEmpty()) {
