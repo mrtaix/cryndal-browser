@@ -74,6 +74,9 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.cryndal.browser.BuildConfig
@@ -157,6 +160,18 @@ data class ThemeHexSpec(
     val isDark: Boolean = false
 )
 
+data class SniffedMedia(
+    val url: String,
+    val ts: Long,
+    val kind: String = "",
+    val mime: String = "",
+    val referer: String = "",
+    val origin: String = "",
+    val userAgent: String = "",
+    val source: String = "",
+    val headers: Map<String, String> = emptyMap()
+)
+
 data class PlayerLaunchRequest(
     val url: String,
     val title: String,
@@ -164,7 +179,10 @@ data class PlayerLaunchRequest(
     val referer: String,
     val agent: String,
     val audioUrl: String = "",
-    val startPositionMs: Long = 0L
+    val startPositionMs: Long = 0L,
+    val origin: String = "",
+    val mime: String = "",
+    val headers: Map<String, String> = emptyMap()
 )
 
 data class PendingDownloadPerm(
@@ -202,7 +220,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val prefs = PrefsStore.prefs(appCtx)
 
     private val holders = mutableListOf<TabHolder>()
-    private val sniffed = Collections.synchronizedMap(WeakHashMap<WebView, LinkedHashMap<String, Long>>())
+    private val sniffed = Collections.synchronizedMap(WeakHashMap<WebView, LinkedHashMap<String, SniffedMedia>>())
+    private val playerScriptHandlers = Collections.synchronizedMap(WeakHashMap<WebView, ScriptHandler>())
     private val badAds = HashSet<String>()
 
     private var themeHex = ThemeHexSpec()
@@ -771,11 +790,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     injectRecent(wv)
                 } else if (isRealPage(h.url)) {
                     injectNotify(wv)
-                    if (prefs.getBoolean("video_player", true)) {
-                        injectPlayer(wv)
-                    } else {
-                        wv.evaluateJavascript("window.__bbPlayerDisabled = 1;", null)
-                    }
+                    injectPlayer(wv)
                 }
             }
         }
@@ -880,6 +895,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             addJavascriptInterface(AiBridge(), "BBAi")
             addJavascriptInterface(BlobDownloadBridge(), "BBBlob")
             addJavascriptInterface(NotifyBridge(h), "BBNotify")
+            if (prefs.getBoolean("js", true) && prefs.getBoolean("video_player", true)) {
+                ensurePlayerDocumentStart(this)
+            }
             ExtensionsEngine.attachBridge(this) { newUrl ->
                 openTab(newUrl, h.isIncognito)
             }
@@ -1061,7 +1079,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             val uri = request?.url ?: return null
             val u = uri.toString()
-            noteMedia(view, u)
+            noteMedia(view, request)
             val blocked = prefs.getBoolean("adblock", true) &&
                 request != null &&
                 !request.isForMainFrame &&
@@ -1621,9 +1639,56 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun injectPlayer(view: WebView) {
-        if (!prefs.getBoolean("js", true) || !prefs.getBoolean("video_player", true)) return
-        val js = readAsset("player.js") ?: return
-        view.evaluateJavascript("window.__bbPlayerDisabled=0;$js", null)
+        if (!prefs.getBoolean("js", true) || !prefs.getBoolean("video_player", true)) {
+            disablePlayerInjection(view)
+            return
+        }
+        val docStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        val hadHandler = synchronized(playerScriptHandlers) { playerScriptHandlers.containsKey(view) }
+        if (docStartSupported) ensurePlayerDocumentStart(view)
+        try {
+            if (docStartSupported && hadHandler) {
+                // Document-start already loaded player.js for this frame; just rescan.
+                view.evaluateJavascript(
+                    "(function(){try{window.__bbPlayerDisabled=0;if(window.__bbScanVideos)window.__bbScanVideos();}catch(e){}})();",
+                    null
+                )
+            } else {
+                // First enable mid-session (or old WebView): load player.js into current frame.
+                val js = readAsset("player.js") ?: return
+                view.evaluateJavascript("window.__bbPlayerDisabled=0;$js", null)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensurePlayerDocumentStart(view: WebView) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        try {
+            synchronized(playerScriptHandlers) {
+                if (playerScriptHandlers.containsKey(view)) return
+                val js = readAsset("player.js") ?: return
+                val handler = WebViewCompat.addDocumentStartJavaScript(
+                    view,
+                    "window.__bbPlayerDisabled=0;\n$js",
+                    setOf("*")
+                )
+                playerScriptHandlers[view] = handler
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun disablePlayerInjection(view: WebView) {
+        try {
+            val handler = synchronized(playerScriptHandlers) { playerScriptHandlers.remove(view) }
+            handler?.remove()
+        } catch (_: Throwable) {
+        }
+        try {
+            view.evaluateJavascript("window.__bbPlayerDisabled = 1;", null)
+        } catch (_: Exception) {
+        }
     }
 
     private fun injectNotify(view: WebView) {
@@ -1863,6 +1928,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun destroyWebView(wv: WebView?, clearEphemeral: Boolean = false) {
         if (wv == null) return
+        try {
+            synchronized(playerScriptHandlers) {
+                playerScriptHandlers.remove(wv)?.let { handler ->
+                    try {
+                        handler.remove()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            sniffed.remove(wv)
+        } catch (_: Exception) {
+        }
         try {
             wv.stopLoading()
             wv.onPause()
@@ -5785,12 +5862,26 @@ return out.slice(0, 60);""",
         if (sel.isEmpty()) return
         val host = adRuleHost(rule.host) ?: rule.host
         val rules = loadAdRulesForHost(host).toMutableList()
-        if (!rules.contains(sel)) rules.add(sel)
+        val added = !rules.contains(sel)
+        if (added) rules.add(sel)
         saveAdRulesForHost(host, rules)
         _lastBlockedAdRule.value = AdRuleCandidate(host, sel, rule.label, rule.parentSelector)
-        stopMarkAsAd()
-        applyAdRulesToActivePage()
+        _pendingAdRule.value = null
+        _adPreviewActive.value = false
         _toastEvents.tryEmit(Lang.t("Ad hidden on this site"))
+        applyAdRulesToActivePage()
+        if (_markAdActive.value) {
+            // Stay in picking mode so the next ad can be blocked right away.
+            try {
+                activeWebView()?.evaluateJavascript(
+                    "(function(){try{var p=document.getElementById('__cryndal_ad_preview');if(p&&p.parentNode)p.parentNode.removeChild(p);if(window.__bbAdPick){if(window.__bbAdPick.showGuides)window.__bbAdPick.showGuides();if(window.__bbAdPick.repick)window.__bbAdPick.repick();}}catch(e){}})();",
+                    null
+                )
+            } catch (_: Exception) {
+            }
+        } else {
+            stopMarkAsAd()
+        }
     }
 
     fun undoLastBlockedAdRule() {
@@ -6150,7 +6241,12 @@ return out.slice(0, 60);""",
         url: String,
         title: String?,
         audioUrl: String = "",
-        customAgent: String? = null
+        customAgent: String? = null,
+        origin: String = "",
+        referer: String = "",
+        cookie: String = "",
+        headers: Map<String, String> = emptyMap(),
+        streamKind: String = ""
     ) {
         val remote = url.startsWith("http://") || url.startsWith("https://")
         val local = url.startsWith("content://") || url.startsWith("file://")
@@ -6159,22 +6255,71 @@ return out.slice(0, 60);""",
         if (url == lastPlayerOpenUrl && now - lastPlayerOpenAt < 1200L) return
         lastPlayerOpenUrl = url
         lastPlayerOpenAt = now
-        val ref = if (remote) (activeHolder()?.url ?: url) else ""
-        val ck = if (remote) cookiesForPlayer(url, ref) else ""
+        val meta = if (remote) {
+            sniffedMeta(activeWebView(), url) ?: sniffedMeta(activeWebView(), url.substringBefore('#'))
+        } else null
+        val pageUrl = activeHolder()?.url.orEmpty()
+        val ref = if (remote) {
+            referer.ifBlank { meta?.referer.orEmpty() }.ifBlank { pageUrl }.ifBlank { url }
+        } else ""
+        val ck = if (remote) cookie.ifBlank { cookiesForPlayer(url, ref) } else ""
         val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
         val pageAgent = try {
             activeWebView()?.settings?.userAgentString
         } catch (_: Exception) {
             null
         }
+        val agent = customAgent?.takeIf { it.isNotBlank() }
+            ?: meta?.userAgent?.takeIf { it.isNotBlank() }
+            ?: pageAgent?.takeIf { it.isNotBlank() }
+            ?: uaMobile
+        val org = origin.ifBlank { meta?.origin.orEmpty() }.ifBlank {
+            if (remote) originOfUrl(ref) else ""
+        }
+        val kind = streamKind.lowercase(Locale.US)
+            .ifBlank { meta?.kind.orEmpty().lowercase(Locale.US) }
+            .ifBlank { if (remote) mediaKindFromUrl(url) else "" }
+        val metaMime = meta?.mime.orEmpty().substringBefore(';').trim()
+        val hintMime = when {
+            kind == "hls" -> "application/vnd.apple.mpegurl"
+            kind == "dash" -> "application/dash+xml"
+            kind == "stream" -> {
+                val low = url.lowercase(Locale.US)
+                if ("dash" in low || ".mpd" in low || "mpd" in low) "application/dash+xml"
+                else "application/vnd.apple.mpegurl"
+            }
+            metaMime.isNotEmpty() && !metaMime.endsWith("/*") && metaMime != "application/octet-stream" -> metaMime
+            else -> ""
+        }
         _popupPlayer.value = PlayerLaunchRequest(
             url = url,
             title = name,
             cookie = ck,
             referer = ref,
-            agent = customAgent ?: pageAgent?.takeIf { it.isNotBlank() } ?: uaMobile,
-            audioUrl = audioUrl
+            agent = agent,
+            audioUrl = audioUrl,
+            origin = org,
+            mime = hintMime,
+            headers = meta?.headers.orEmpty() + headers
         )
+    }
+
+    private fun originOfUrl(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return try {
+            val uri = Uri.parse(raw)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return ""
+            val rawHost = uri.host ?: return ""
+            val host = if (':' in rawHost && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+            val port = uri.port
+            if (port > 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))) {
+                "$scheme://$host:$port"
+            } else {
+                "$scheme://$host"
+            }
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun cookiesForPlayer(mediaUrl: String, referer: String): String {
@@ -6793,29 +6938,159 @@ return out.slice(0, 60);""",
         return adMediaPathRegex.containsMatchIn(pathAndQuery)
     }
 
-    private fun noteMedia(view: WebView?, url: String?) {
-        if (view == null || url == null) return
-        val u = url.substringBefore('#')
-        val low = u.lowercase(Locale.US)
-        val path = low.substringBefore('?')
-        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".cmfv") || path.endsWith(".cmfa")) return
-        if (isLikelyAdMediaUrl(u)) return
-        if ("googlevideo.com/videoplayback" in low && ("&range=" in low || "?range=" in low)) return
-        val kind = MediaFinder.classifyUrl(u)
-        val isPlayableMedia = kind == "video" || kind == "stream" || kind == "audio"
-        if (!isPlayableMedia && MEDIA_EXT.none { path.endsWith(it) }) return
-        synchronized(sniffed) {
-            val map = sniffed.getOrPut(view) { LinkedHashMap() }
-            map.remove(u)
-            map[u] = System.currentTimeMillis()
-            while (map.size > 40) {
-                val first = map.keys.firstOrNull { k ->
-                    val kp = k.lowercase(Locale.US).substringBefore('?')
-                    !kp.endsWith(".m3u8") && !kp.endsWith(".mpd")
-                } ?: map.keys.firstOrNull() ?: break
-                map.remove(first)
+    private val hlsParamRegex = Regex("(^|&)(format|type|ext|output|mime|mime_type|content-type|container|f)=[^&]*(hls|m3u8|mpegurl)")
+    private val hlsMimeRegex = Regex("(^|&)(mime|mime_type|content-type)=application(?:%2f|/)(?:x-|vnd\\.apple\\.)?mpegurl")
+    private val dashParamRegex = Regex("(^|&)(format|type|ext|output|mime|mime_type|content-type|container|f)=[^&]*(dash|mpd)")
+    private val dashMimeRegex = Regex("(^|&)(mime|mime_type|content-type)=application(?:%2f|/)dash(?:\\+|%2b)xml")
+    private val videoParamRegex = Regex("(^|&)(format|type|ext|output)=[^&]*(mp4|video)")
+    private val videoMimeRegex = Regex("(^|&)(mime|mime_type|content-type)=video(?:%2f|/)")
+    private val audioMimeRegex = Regex("(^|&)(mime|mime_type|content-type)=audio(?:%2f|/)")
+    private val audioParamRegex = Regex("(^|&)(format|type|ext|output)=[^&]*(mp3|m4a|aac|ogg|opus|audio)")
+    private val streamPathRegex = Regex("/(manifest|playlists?|master|chunklist)([/_.-][^/?]*)?$")
+    private val skipAssetExt = arrayOf(
+        ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".html", ".htm", ".map",
+        ".ts", ".m4s", ".cmfv", ".cmfa", ".m4f", ".m4i", ".vtt", ".srt"
+    )
+
+    private fun isSkippableAssetUrl(lowPath: String): Boolean =
+        skipAssetExt.any { lowPath.endsWith(it) }
+
+    private fun kindRank(kind: String): Int = when (kind.lowercase(Locale.US)) {
+        "hls", "dash" -> 3
+        "stream" -> 2
+        "video", "audio" -> 1
+        else -> 0
+    }
+
+    private fun mediaKindFromUrl(raw: String): String {
+        val low = raw.lowercase(Locale.US)
+        val path = low.substringBefore('?').substringBefore('#')
+        if (path.endsWith(".m3u8")) return "hls"
+        if (path.endsWith(".mpd")) return "dash"
+        val q = low.indexOf('?')
+        if (q >= 0) {
+            val query = low.substring(q + 1).substringBefore('#')
+            if (query.isNotEmpty()) {
+                if (("hls" in query || "m3u8" in query || "mpegurl" in query) &&
+                    (hlsParamRegex.containsMatchIn(query) || hlsMimeRegex.containsMatchIn(query))
+                ) return "hls"
+                if (("dash" in query || "mpd" in query) &&
+                    (dashParamRegex.containsMatchIn(query) || dashMimeRegex.containsMatchIn(query))
+                ) return "dash"
+                if (("mp4" in query || "video" in query) &&
+                    (videoParamRegex.containsMatchIn(query) || videoMimeRegex.containsMatchIn(query))
+                ) return "video"
+                if (("audio" in query || "mp3" in query || "m4a" in query || "aac" in query ||
+                        "ogg" in query || "opus" in query) &&
+                    (audioParamRegex.containsMatchIn(query) || audioMimeRegex.containsMatchIn(query))
+                ) return "audio"
             }
         }
+        if (path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".webm") || path.endsWith(".mkv") ||
+            path.endsWith(".mov") || path.endsWith(".3gp")) return "video"
+        if (path.endsWith(".mp3") || path.endsWith(".m4a") || path.endsWith(".aac") || path.endsWith(".ogg") ||
+            path.endsWith(".opus") || path.endsWith(".wav") || path.endsWith(".flac")) return "audio"
+        if (streamPathRegex.containsMatchIn(path) &&
+            ("hls" in low || "dash" in low || "m3u8" in low || "mpd" in low || "manifest" in low ||
+                "playlist" in low || "master" in low || "chunklist" in low || "stream" in low ||
+                "video" in low || "media" in low)
+        ) return "stream"
+        return ""
+    }
+
+    private fun sniffKindFrom(raw: String?, mime: String?, url: String): String {
+        val k = raw.orEmpty().lowercase(Locale.US)
+        val m = mime.orEmpty().lowercase(Locale.US)
+        val fromUrl = mediaKindFromUrl(url)
+        return when {
+            "hls" in k || "m3u8" in k || "mpegurl" in k || "mpegurl" in m || fromUrl == "hls" -> "hls"
+            "dash" in k || "mpd" in k || "dash+xml" in k || "dash+xml" in m || fromUrl == "dash" -> "dash"
+            k == "stream" || k == "manifest" || fromUrl == "stream" -> "stream"
+            "audio" in k || m.startsWith("audio/") || fromUrl == "audio" -> "audio"
+            "video" in k || k == "mp4" || k == "file" || m.startsWith("video/") || fromUrl == "video" -> "video"
+            else -> ""
+        }
+    }
+
+    private fun headerIgnoreCase(headers: Map<String, String>?, name: String): String {
+        if (headers.isNullOrEmpty()) return ""
+        for ((k, v) in headers) {
+            if (k.equals(name, ignoreCase = true) && v.isNotBlank()) return v
+        }
+        return ""
+    }
+
+    private fun storeSniffedMedia(view: WebView, media: SniffedMedia) {
+        synchronized(sniffed) {
+            val map = sniffed.getOrPut(view) { LinkedHashMap() }
+            val prev = map.remove(media.url)
+            val merged = if (prev == null) media else media.copy(
+                ts = media.ts,
+                kind = when {
+                    kindRank(media.kind) > kindRank(prev.kind) -> media.kind
+                    kindRank(prev.kind) > kindRank(media.kind) -> prev.kind
+                    media.kind.isNotBlank() -> media.kind
+                    else -> prev.kind
+                },
+                mime = media.mime.ifBlank { prev.mime },
+                referer = media.referer.ifBlank { prev.referer },
+                origin = media.origin.ifBlank { prev.origin },
+                userAgent = media.userAgent.ifBlank { prev.userAgent },
+                source = if (media.source == "js" || prev.source == "js") "js" else media.source.ifBlank { prev.source },
+                headers = if (prev.headers.isEmpty()) media.headers else prev.headers + media.headers
+            )
+            map[media.url] = merged
+            while (map.size > 48) {
+                val victim = map.values.firstOrNull { it.kind != "hls" && it.kind != "dash" }?.url
+                    ?: map.keys.firstOrNull() ?: break
+                map.remove(victim)
+            }
+        }
+    }
+
+    private fun noteMedia(view: WebView?, request: WebResourceRequest?) {
+        if (view == null || request == null) return
+        val uri = request.url ?: return
+        val u = uri.toString().substringBefore('#')
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return
+        val low = u.lowercase(Locale.US)
+        val path = low.substringBefore('?').substringBefore('#')
+        if (isSkippableAssetUrl(path)) return
+        val kind = mediaKindFromUrl(u)
+        if (kind.isEmpty() && MEDIA_EXT.none { path.endsWith(it) }) return
+        if (isLikelyAdMediaUrl(u)) return
+        if ("googlevideo.com/videoplayback" in low && ("&range=" in low || "?range=" in low)) return
+        val hs = request.requestHeaders
+        val referer = headerIgnoreCase(hs, "Referer")
+        val origin = headerIgnoreCase(hs, "Origin")
+        val userAgent = headerIgnoreCase(hs, "User-Agent")
+        val kept = LinkedHashMap<String, String>()
+        if (!hs.isNullOrEmpty()) {
+            for ((k, v) in hs) {
+                if (k.isNullOrBlank() || v.isNullOrBlank()) continue
+                val lk = k.lowercase(Locale.US)
+                if (lk == "authorization" || lk == "x-requested-with" || lk == "x-auth-token" ||
+                    lk == "x-api-key" || lk == "token" || lk == "accept-language"
+                ) {
+                    kept[k] = v
+                }
+            }
+        }
+        storeSniffedMedia(
+            view,
+            SniffedMedia(
+                url = u,
+                ts = System.currentTimeMillis(),
+                kind = kind.ifEmpty { "video" },
+                mime = "",
+                referer = referer,
+                origin = origin,
+                userAgent = userAgent,
+                source = "net",
+                headers = kept
+            )
+        )
     }
 
     private fun sniffedList(view: WebView?): List<String> {
@@ -6826,24 +7101,47 @@ return out.slice(0, 60);""",
         }
     }
 
+    private fun sniffedMeta(view: WebView?, url: String): SniffedMedia? {
+        if (view == null) return null
+        synchronized(sniffed) {
+            return sniffed[view]?.get(url)
+        }
+    }
+
     private fun sniffedBest(view: WebView?): String? {
-        val all = sniffedList(view).filter { !isLikelyAdMediaUrl(it) }
-        val streams = all.filter { u ->
-            val p = u.lowercase(Locale.US).substringBefore('?')
-            p.endsWith(".m3u8") || p.endsWith(".mpd")
+        if (view == null) return null
+        val entries = synchronized(sniffed) {
+            sniffed[view]?.values?.toList()?.asReversed() ?: emptyList()
         }
-        if (streams.isNotEmpty()) {
-            return streams.firstOrNull { u ->
-                val p = u.lowercase(Locale.US).substringBefore('?')
-                "master" in p || "playlist" in p || "index" in p
-            } ?: streams.first()
+        var best: SniffedMedia? = null
+        var bestScore = -1
+        for (m in entries) {
+            if (isLikelyAdMediaUrl(m.url)) continue
+            val low = m.url.lowercase(Locale.US)
+            val path = low.substringBefore('?')
+            val kind = m.kind.lowercase(Locale.US)
+            val mime = m.mime.lowercase(Locale.US)
+            if ("googlevideo.com/videoplayback" in low && ("&range=" in low || "?range=" in low)) continue
+            var score = when (kind) {
+                "hls", "dash" -> 100
+                "stream" -> 80
+                "video" -> 60
+                "audio" -> 20
+                else -> 10
+            }
+            if (kind == "hls" || kind == "dash") {
+                if ("master" in path || "playlist" in path || "index" in path || "manifest" in path) score += 30
+                if ("mpegurl" in mime || "dash+xml" in mime) score += 15
+                if (m.source == "js") score += 20
+            }
+            if (path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv")) score += 10
+            if ("googlevideo.com/videoplayback" in low) score -= 5
+            if (score > bestScore) {
+                bestScore = score
+                best = m
+            }
         }
-        return all.firstOrNull { u ->
-            val low = u.lowercase(Locale.US)
-            if ("googlevideo.com/videoplayback" in low) return@firstOrNull false
-            val k = MediaFinder.classifyUrl(u)
-            k == "video" || k == "stream"
-        }
+        return best?.url
     }
 
     private fun syncYouTubeTheme() {
@@ -7034,15 +7332,18 @@ return out.slice(0, 60);""",
     }
 
     private inner class PlayerBridge(private val page: WebView) {
+        private fun playerEnabled(): Boolean =
+            prefs.getBoolean("js", true) && prefs.getBoolean("video_player", true)
+
         @JavascriptInterface
-        fun open(url: String?, title: String?): Boolean {
-            if (!prefs.getBoolean("video_player", true)) return false
+        fun open(url: String?, title: String?, frameUrl: String?): Boolean {
+            if (!playerEnabled()) return false
             if (url == null) return false
             var u = url.trim()
             if (u.startsWith("blob:") || u.startsWith("mediasource:")) {
                 val fallback = u.substringAfter(':').trim()
                     .takeIf { (it.startsWith("http://") || it.startsWith("https://")) && !isLikelyAdMediaUrl(it) }
-                val sniffed = sniffedBest(page) ?: sniffedBest(activeWebView())
+                val sniffed = sniffedBest(page)
                 u = when {
                     fallback != null -> fallback
                     sniffed != null && !isLikelyAdMediaUrl(sniffed) -> sniffed
@@ -7052,9 +7353,93 @@ return out.slice(0, 60);""",
             if (isLikelyAdMediaUrl(u)) return false
             if (!u.startsWith("https://") && !u.startsWith("http://")) return false
             val target = u
-            val name = title?.takeIf { it.isNotBlank() } ?: activeHolder()?.title.orEmpty()
+            val name = title?.takeIf { it.isNotBlank() }
+            val frameParam = frameUrl?.trim()?.takeIf {
+                it.startsWith("http://") || it.startsWith("https://")
+            }
+            val meta = sniffedMeta(page, target) ?: sniffedMeta(page, target.substringBefore('#'))
             viewModelScope.launch(Dispatchers.Main) {
-                openPlayer(target, name)
+                val frame = frameParam
+                    ?: page.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                    ?: activeHolder()?.url.orEmpty()
+                val ref = meta?.referer?.takeIf {
+                    it.startsWith("http://") || it.startsWith("https://")
+                } ?: frame
+                val org = meta?.origin?.takeIf { it.isNotBlank() } ?: originOfUrl(frame)
+                openPlayer(
+                    url = target,
+                    title = name,
+                    customAgent = meta?.userAgent?.takeIf { it.isNotBlank() },
+                    origin = org,
+                    referer = ref,
+                    headers = meta?.headers.orEmpty(),
+                    streamKind = meta?.kind.orEmpty()
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun note(url: String?, kind: String?, mime: String?, frameUrl: String?) {
+            if (!playerEnabled()) return
+            val u = url?.trim()?.substringBefore('#') ?: return
+            if (!u.startsWith("http://") && !u.startsWith("https://")) return
+            val low = u.lowercase(Locale.US)
+            if (isSkippableAssetUrl(low.substringBefore('?'))) return
+            if (isLikelyAdMediaUrl(u)) return
+            val m = mime.orEmpty()
+            val k = sniffKindFrom(kind, m, u)
+            if (k.isEmpty()) return
+            val pageUrl = frameUrl?.takeIf {
+                it.startsWith("http://") || it.startsWith("https://")
+            }.orEmpty()
+            storeSniffedMedia(
+                page,
+                SniffedMedia(
+                    url = u,
+                    ts = System.currentTimeMillis(),
+                    kind = k,
+                    mime = m,
+                    referer = pageUrl,
+                    origin = originOfUrl(pageUrl),
+                    source = "js"
+                )
+            )
+        }
+
+        @JavascriptInterface
+        fun openTube(pageUrl: String?, title: String?): Boolean {
+            if (!playerEnabled()) return false
+            val name = title?.takeIf { it.isNotBlank() }
+            val id = Tube.videoId(pageUrl) ?: Tube.videoId(page.url) ?: return false
+            viewModelScope.launch(Dispatchers.Main) {
+                val streams = withContext(Dispatchers.IO) {
+                    try {
+                        withTimeoutOrNull(8000L) { Tube.resolve(id) }.orEmpty()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+                val playable = streams.filter { it.url.startsWith("http") }
+                val picked = playable.firstOrNull { it.quality.startsWith("720") }
+                    ?: playable.firstOrNull { it.audioUrl.isEmpty() }
+                    ?: playable.firstOrNull()
+                if (picked != null) {
+                    openPlayer(
+                        url = picked.url,
+                        title = name,
+                        audioUrl = picked.audioUrl,
+                        customAgent = Tube.uaForUrl(picked.url),
+                        origin = "https://www.youtube.com",
+                        referer = "https://www.youtube.com/",
+                        streamKind = "video"
+                    )
+                } else {
+                    val why = Tube.friendlyError()
+                    _toastEvents.tryEmit(why.ifBlank { Lang.t("এই ভিডিওটা চালানো যাচ্ছে না") })
+                }
             }
             return true
         }

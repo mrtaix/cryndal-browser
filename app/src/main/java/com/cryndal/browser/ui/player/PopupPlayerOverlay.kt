@@ -100,6 +100,22 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 
+private fun popupPlaybackErrorText(error: PlaybackException): String {
+    return when (error.errorCode) {
+        PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED,
+        PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED,
+        PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_DRM_CONTENT_ERROR -> "DRM-protected video can't be played here"
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "Server refused the video (link expired or needs headers)"
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED -> "This video codec isn't supported on this device"
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "Stream format not supported here (encrypted or live stream?)"
+        else -> error.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: Lang.t("এই ভিডিওটা চালানো যাচ্ছে না")
+    }
+}
+
 @UnstableApi
 private fun popupSwOnlySelector(): MediaCodecSelector {
     return MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
@@ -120,12 +136,17 @@ private fun popupSwOnlySelector(): MediaCodecSelector {
 }
 
 @UnstableApi
-private fun popupMediaItem(link: String): MediaItem {
+private fun popupMediaItem(link: String, hintMime: String = ""): MediaItem {
     val builder = MediaItem.Builder().setUri(Uri.parse(link))
-    val low = link.lowercase(Locale.US).substringBefore('?')
+    val low = link.lowercase(Locale.US)
+    val hm = hintMime.substringBefore(';').trim().lowercase(Locale.US)
     when {
-        low.endsWith(".m3u8") || ".m3u8" in low -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        low.endsWith(".mpd") || ".mpd" in low -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        "mpegurl" in hm || "m3u8" in hm || low.contains(".m3u8") ->
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        "dash+xml" in hm || "mpd" in hm || low.contains(".mpd") ->
+            builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        hm.startsWith("video/") || hm.startsWith("audio/") ->
+            builder.setMimeType(hintMime.substringBefore(';').trim())
     }
     return builder.build()
 }
@@ -142,18 +163,7 @@ private fun buildPopupExoPlayer(
     onVideoSize: (Int, Int) -> Unit,
     onError: (PlaybackException, Long) -> Unit
 ): ExoPlayer {
-    val headers = HashMap<String, String>()
-    if (request.cookie.isNotEmpty()) headers["Cookie"] = request.cookie
-    if (request.referer.isNotEmpty()) {
-        headers["Referer"] = request.referer
-        try {
-            val ru = Uri.parse(request.referer)
-            val scheme = ru.scheme ?: "https"
-            val host = ru.host
-            if (!host.isNullOrEmpty()) headers["Origin"] = "$scheme://$host"
-        } catch (_: Exception) {
-        }
-    }
+    val headers = buildPlayerHeaders(request.cookie, request.referer, request.origin, request.headers)
     val httpFactory = DefaultHttpDataSource.Factory().apply {
         setUserAgent(
             request.agent.ifEmpty {
@@ -202,11 +212,11 @@ private fun buildPopupExoPlayer(
     })
     if (request.audioUrl.isNotEmpty()) {
         val msFactory = DefaultMediaSourceFactory(dsFactory)
-        val vSrc = msFactory.createMediaSource(popupMediaItem(request.url))
+        val vSrc = msFactory.createMediaSource(popupMediaItem(request.url, request.mime))
         val aSrc = msFactory.createMediaSource(popupMediaItem(request.audioUrl))
         player.setMediaSource(MergingMediaSource(vSrc, aSrc))
     } else {
-        player.setMediaItem(popupMediaItem(request.url))
+        player.setMediaItem(popupMediaItem(request.url, request.mime))
     }
     player.playbackParameters = PlaybackParameters(1f)
     if (resumeMs > 0) player.seekTo(resumeMs)
@@ -310,8 +320,7 @@ fun PopupPlayerOverlay(
                     positionMs = pos
                     attempt = 1
                 } else {
-                    errorText = error.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: Lang.t("এই ভিডিওটা চালানো যাচ্ছে না")
+                    errorText = popupPlaybackErrorText(error)
                     isBuffering = false
                 }
             }

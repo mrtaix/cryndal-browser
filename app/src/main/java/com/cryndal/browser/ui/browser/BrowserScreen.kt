@@ -1214,6 +1214,19 @@ fun BrowserScreen(
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
+                        IconButton(
+                            onClick = viewModel::stopMarkAsAd,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("mark_ad_exit_button")
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = stringResource(R.string.cd_close),
+                                tint = cs.onErrorContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }

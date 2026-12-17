@@ -142,6 +142,18 @@ class MainActivity : ComponentActivity() {
                         putExtra("cookie", req.cookie)
                         putExtra("referer", req.referer)
                         putExtra("agent", req.agent)
+                        if (req.origin.isNotEmpty()) putExtra("origin", req.origin)
+                        if (req.mime.isNotEmpty()) putExtra("mime", req.mime)
+                        if (req.headers.isNotEmpty()) {
+                            val hk = ArrayList<String>(req.headers.size)
+                            val hv = ArrayList<String>(req.headers.size)
+                            for ((k, v) in req.headers) {
+                                hk.add(k)
+                                hv.add(v)
+                            }
+                            putStringArrayListExtra("headerKeys", hk)
+                            putStringArrayListExtra("headerValues", hv)
+                        }
                         putExtra("startMs", req.startPositionMs)
                         if (req.url.startsWith("content://") || req.url.startsWith("file://")) {
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

@@ -139,6 +139,9 @@ class PlayerActivity : ComponentActivity() {
     private var cookie: String = ""
     private var referer: String = ""
     private var agent: String = ""
+    private var origin: String = ""
+    private var mimeHint: String = ""
+    private var extraHeaders: Map<String, String> = emptyMap()
     private var startMs: Long = 0L
 
     private var exoPlayer: ExoPlayer? = null
@@ -178,6 +181,19 @@ class PlayerActivity : ComponentActivity() {
         cookie = intent.getStringExtra("cookie").orEmpty()
         referer = intent.getStringExtra("referer").orEmpty()
         agent = intent.getStringExtra("agent").orEmpty()
+        origin = intent.getStringExtra("origin").orEmpty()
+        mimeHint = intent.getStringExtra("mime").orEmpty()
+        val hk = intent.getStringArrayListExtra("headerKeys")
+        val hv = intent.getStringArrayListExtra("headerValues")
+        if (hk != null && hv != null) {
+            val hm = LinkedHashMap<String, String>()
+            for (i in 0 until minOf(hk.size, hv.size)) {
+                val k = hk[i]?.trim().orEmpty()
+                val v = hv[i].orEmpty()
+                if (k.isNotEmpty() && v.isNotEmpty()) hm[k] = v
+            }
+            extraHeaders = hm
+        }
         if (url.isEmpty()) {
             finish()
             return
@@ -238,19 +254,7 @@ class PlayerActivity : ComponentActivity() {
         lastShownPos = resumeMs
         positionMs = resumeMs
 
-        val headers = HashMap<String, String>()
-        if (cookie.isNotEmpty()) headers["Cookie"] = cookie
-        if (referer.isNotEmpty()) {
-            headers["Referer"] = referer
-            headers["Origin"] = try {
-                val ru = Uri.parse(referer)
-                val scheme = ru.scheme ?: "https"
-                val host = ru.host
-                if (!host.isNullOrEmpty()) "$scheme://$host" else ""
-            } catch (_: Exception) {
-                ""
-            }
-        }
+        val headers = buildPlayerHeaders(cookie, referer, origin, extraHeaders)
         headers.entries.removeAll { it.value.isEmpty() }
 
         val httpFactory = DefaultHttpDataSource.Factory().apply {
@@ -332,22 +336,27 @@ class PlayerActivity : ComponentActivity() {
 
         exoPlayer = player
         videoSurfaceView?.let { player.setVideoTextureView(it) }
-        fun mediaItemFor(link: String): MediaItem {
+        fun mediaItemFor(link: String, hintMime: String = ""): MediaItem {
             val builder = MediaItem.Builder().setUri(Uri.parse(link))
-            val low = link.lowercase(Locale.US).substringBefore('?')
+            val low = link.lowercase(Locale.US)
+            val hm = hintMime.substringBefore(';').trim().lowercase(Locale.US)
             when {
-                low.endsWith(".m3u8") || ".m3u8" in low -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                low.endsWith(".mpd") || ".mpd" in low -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                "mpegurl" in hm || "m3u8" in hm || low.contains(".m3u8") ->
+                    builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                "dash+xml" in hm || "mpd" in hm || low.contains(".mpd") ->
+                    builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                hm.startsWith("video/") || hm.startsWith("audio/") ->
+                    builder.setMimeType(hintMime.substringBefore(';').trim())
             }
             return builder.build()
         }
         if (audioUrl.isNotEmpty()) {
             val msFactory = DefaultMediaSourceFactory(dsFactory)
-            val vSrc = msFactory.createMediaSource(mediaItemFor(url))
+            val vSrc = msFactory.createMediaSource(mediaItemFor(url, mimeHint))
             val aSrc = msFactory.createMediaSource(mediaItemFor(audioUrl))
             player.setMediaSource(MergingMediaSource(vSrc, aSrc))
         } else {
-            player.setMediaItem(mediaItemFor(url))
+            player.setMediaItem(mediaItemFor(url, mimeHint))
         }
         player.playbackParameters = PlaybackParameters(speed)
         player.volume = if (isMuted) 0f else 1f
@@ -614,9 +623,7 @@ class PlayerActivity : ComponentActivity() {
                         factory = { ctx ->
                             VideoView(ctx).apply {
                                 legacyVideoView = this
-                                val headers = HashMap<String, String>()
-                                if (cookie.isNotEmpty()) headers["Cookie"] = cookie
-                                if (referer.isNotEmpty()) headers["Referer"] = referer
+                                val headers = buildPlayerHeaders(cookie, referer, origin, extraHeaders)
                                 if (agent.isNotEmpty()) headers["User-Agent"] = agent
                                 setVideoURI(Uri.parse(url), headers)
                                 setOnPreparedListener { mp ->
