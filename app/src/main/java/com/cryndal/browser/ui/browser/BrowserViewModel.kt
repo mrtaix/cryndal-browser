@@ -86,6 +86,7 @@ import com.cryndal.browser.ai.AiChatSession
 import com.cryndal.browser.ai.AiConfigState
 import com.cryndal.browser.ai.AiMessage
 import com.cryndal.browser.ai.AiRepository
+import com.cryndal.browser.ai.AiResponse
 import com.cryndal.browser.ai.AiThinkingLevel
 import com.cryndal.browser.ai.CryndalAiRepository
 import com.cryndal.browser.ai.CustomApiProvider

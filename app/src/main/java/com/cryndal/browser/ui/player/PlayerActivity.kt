@@ -256,8 +256,6 @@ class PlayerActivity : ComponentActivity() {
         val httpFactory = DefaultHttpDataSource.Factory().apply {
             setUserAgent(agent.ifEmpty { "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36" })
             setAllowCrossProtocolRedirects(true)
-            setConnectTimeoutMillis(20_000)
-            setReadTimeoutMillis(30_000)
             if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
         }
         val dsFactory = DefaultDataSource.Factory(this, httpFactory)

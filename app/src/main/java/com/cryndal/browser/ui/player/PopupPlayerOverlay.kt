@@ -160,8 +160,6 @@ private fun buildPopupExoPlayer(
             }
         )
         setAllowCrossProtocolRedirects(true)
-        setConnectTimeoutMillis(20_000)
-        setReadTimeoutMillis(30_000)
         if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
     }
     val dsFactory = DefaultDataSource.Factory(context, httpFactory)
